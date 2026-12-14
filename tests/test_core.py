@@ -2095,3 +2095,24 @@ def test_work_session_keeps_card_when_same_pr_is_reviewed():
     card = next(c for c in board["cards"] if c["key"] == "acme/charts#3")
     assert [s["id"] for s in card["sessions"]] == ["bbbb2222"]
     assert "rev2" not in {s["id"] for s in board["unlinked"]}
+
+
+def test_review_session_whose_pr_is_also_its_child_places_no_issue_card():
+    st = {**JOBS["rev1"], "children": [{"kind": "pr", "href": "https://github.com/acme/infra/pull/60"}]}
+    (core.JOBS / "rev1" / "state.json").write_text(json.dumps(st))
+    board = core.build_board()
+    assert "acme/infra#5" not in {c["key"] for c in board["cards"]}
+    assert "rev1" not in {s["id"] for s in board["unlinked"]}
+
+
+# "review:owner/repo#N" parses as no ref by itself; a URL after the prefix would, without the split.
+@pytest.mark.parametrize("pr", ["acme/infra#60", "https://github.com/acme/infra/pull/60"])
+def test_manual_review_link_places_no_issue_card(pr, monkeypatch):
+    queries = []
+    monkeypatch.setattr(core, "graphql", lambda query, variables=None: queries.append(query) or fake_graphql(query, variables))
+    (core.JOBS / "rev1" / "state.json").write_text(json.dumps({**JOBS["rev1"], "intent": "look at this"}))
+    core.link_review("rev1", pr)
+    board = core.build_board()
+    assert not any("issueOrPullRequest(number: 60)" in q for q in queries)  # the reviewed PR is not resolved for issues
+    assert "acme/infra#5" not in {c["key"] for c in board["cards"]}
+    assert "rev1" not in {s["id"] for s in board["unlinked"]}

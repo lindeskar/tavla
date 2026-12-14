@@ -385,12 +385,13 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
         except FileNotFoundError, NotADirectoryError, json.JSONDecodeError:
             continue
         pr_hrefs = [c["href"] for c in st.get("children") or [] if c.get("kind") == "pr" and c.get("href")]
-        intent_refs = parse_refs(st.get("intent") or "")
+        intent_refs, child_refs = parse_refs(st.get("intent") or ""), parse_refs(" ".join(pr_hrefs))
         explicit, reviews = split_links(links.get(d.name, []))
-        # A review session's prompt names the PR it reviews, not work toward that PR's issues.
+        # A review session's prompt names the PR it reviews, not work toward that PR's issues; it can also show up as a child.
         if is_review_prompt(st.get("intent") or ""):
             reviews, intent_refs = sorted({*reviews, *map(key_of, intent_refs)}), []
-        refs = intent_refs + parse_refs(" ".join(pr_hrefs))
+            child_refs = [r for r in child_refs if key_of(r) not in reviews]
+        refs = intent_refs + child_refs
         result = (st.get("output") or {}).get("result")
         raw.append(
             (
