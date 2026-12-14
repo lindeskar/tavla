@@ -391,6 +391,8 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
         # A review session's prompt names the PR it reviews, not work toward that PR's issues; it can also show up as a child.
         if is_review_prompt(st.get("intent") or ""):
             reviews, intent_refs = sorted({*reviews, *map(key_of, intent_refs)}), []
+        if reviews:
+            intent_refs = [r for r in intent_refs if key_of(r) not in reviews]
             child_refs = [r for r in child_refs if key_of(r) not in reviews]
         refs = intent_refs + child_refs
         result = (st.get("output") or {}).get("result")

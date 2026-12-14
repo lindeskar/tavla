@@ -2118,6 +2118,14 @@ def test_manual_review_link_places_no_issue_card(pr, monkeypatch):
     assert "rev1" not in {s["id"] for s in board["unlinked"]}
 
 
+def test_custom_prompt_review_places_no_issue_card():
+    (core.JOBS / "rev1" / "state.json").write_text(json.dumps({**JOBS["rev1"], "intent": "look at the migration\n\nhttps://github.com/acme/infra/pull/60"}))
+    core.link_review("rev1", "acme/infra#60")
+    board = core.build_board()
+    assert "acme/infra#5" not in {c["key"] for c in board["cards"]}
+    assert "rev1" not in {s["id"] for s in board["unlinked"]}
+
+
 def needs_card(key, in_search=True):
     return {"key": key, "inSearch": in_search}
 
