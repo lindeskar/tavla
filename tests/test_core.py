@@ -2229,8 +2229,9 @@ def test_alert_text_one_and_many():
 def test_alert_text_strips_control_characters_and_cuts_length():
     from tavla import tui
 
-    text = tui.alert_text([{"key": "a/b#1", "title": "x\x1b]0;pwned\x07y\n\x7f"}])
-    assert not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+    text = tui.alert_text([{"key": "a/b#1", "title": "x\x1b]0;pwned\x07y\n\x7f\x9bz"}])
+    assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text)
+    assert text == "Review requested: b #1 x]0;pwnedyz"
     assert len(tui.alert_text([{"key": "a/b#1", "title": "t" * 500}])) == 200
 
 
@@ -2268,6 +2269,26 @@ def test_tui_alerts_once_for_new_needs_review(monkeypatch):
 
     asyncio.run(scenario())
     assert len(alerts) == 1 and alerts[0].startswith("Review requested: infra #412 ")
+
+
+def test_tui_alert_title_with_markup_is_shown_literally(monkeypatch):
+    app = review_app(monkeypatch)
+    toasts = []
+    real_notify = app.notify
+    monkeypatch.setattr(app, "notify", lambda text, **kw: toasts.append((text, kw)) or real_notify(text, **kw))
+    title = "[WIP] x [/oops] y"
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            core.save_review_state({**core.load_review_state(), "inNeeds": []})
+            card = {"key": "acme/infra#7", "title": title, "inSearch": True}
+            await app.apply({**app.data, "reviewsFresh": True, "reviews": {"needs": [card], "approved": []}})
+            await pilot.pause()
+
+    asyncio.run(scenario())
+    assert [(t, kw.get("markup")) for t, kw in toasts] == [(f"Review requested: infra #7 {title}", False)]
 
 
 def test_tui_no_alert_from_cached_board(monkeypatch):
