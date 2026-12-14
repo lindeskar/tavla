@@ -1205,6 +1205,20 @@ def new_unlinked_session(prompt: str, name: str = "") -> str:
     return start_background(prompt.strip(), name)
 
 
+def review_prompt(url: str, custom: str = "") -> str:
+    if not custom.strip():
+        return f"{REVIEW_SKILL} {url}"
+    return custom.strip() if url in custom else f"{custom.strip()}\n\n{url}"
+
+
+def new_review_session(pr: dict, custom: str = "") -> str:
+    """A background session reviewing a PR: the review skill on its URL, or a custom prompt that gets the URL appended."""
+    # Only the skill line is shared by every review; a custom prompt lets Claude name the session after it.
+    sid = start_background(review_prompt(pr["url"], custom), "" if custom.strip() else f"review {pr['key'].split('/', 1)[-1]} {pr['title']}")
+    link_review(sid, pr["key"])
+    return sid
+
+
 def start_background(prompt: str, name: str = "") -> str:
     argv = ["claude", "--bg", *(["--name", name.strip()[:60]] if name.strip() else []), prompt]
     out = run(argv, cwd=SESSION_CWD)

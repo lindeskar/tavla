@@ -565,6 +565,41 @@ class AskPrompt(ModalScreen[tuple[str, bool, bool] | None]):
         self.dismiss(None)
 
 
+class AskReview(ModalScreen[tuple[str, bool] | None]):
+    """A review session on a PR: run the review skill on it, or a custom prompt; the answer is (custom prompt or "", attach)."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel"), Binding("enter", "submit", "Start", priority=True)]
+
+    def __init__(self, question: str) -> None:
+        super().__init__()
+        self.question = question
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="ask"):
+            yield Label(f"{self.question}  [$text-muted]enter starts · ctrl+g editor · esc cancels[/]")
+            with RadioSet(id="review-choice"):
+                yield RadioButton(f"Run {core.REVIEW_SKILL} <url>", value=True, id="review-skill")
+                yield RadioButton("Custom prompt", id="review-custom")
+            yield PromptArea(id="prompt", placeholder="prompt (the PR URL is added when it is missing)", soft_wrap=True, show_line_numbers=False, disabled=True)
+            yield Checkbox("Attach to the session (new terminal tab)", value=False, id="attach-now")
+
+    @on(RadioSet.Changed)
+    def choice_changed(self) -> None:
+        prompt = self.query_one("#prompt", TextArea)
+        prompt.disabled = self.query_one("#review-skill", RadioButton).value
+
+    def action_submit(self) -> None:
+        custom = not self.query_one("#review-skill", RadioButton).value
+        prompt = self.query_one("#prompt", TextArea).text.strip() if custom else ""
+        if custom and not prompt:
+            self.notify("A custom prompt needs text.", severity="error")
+            return
+        self.dismiss((prompt, self.query_one("#attach-now", Checkbox).value))
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class NewIssue(ModalScreen[dict | None]):
     """Repo, title, optional body and assignment for a new issue; enter in the title or ctrl+s creates it."""
 
@@ -856,8 +891,7 @@ class BoardApp(App):
         # Letters pressed on a dialog's radio set or checkbox bubble up to the app; only its own keys apply there.
         if isinstance(self.screen, ModalScreen) and action in BOARD_ACTIONS:
             return False
-        # n starts a session on an issue, which a review card is not.
-        return not (self.mode == "reviews" and (action in BOARD_ONLY or action == "new"))
+        return not (self.mode == "reviews" and action in BOARD_ONLY)
 
     # --- data ------------------------------------------------------------------
 
@@ -1175,7 +1209,7 @@ class BoardApp(App):
             sessions.action_first()  # with only deleted sessions the first row is their divider
             sessions.focus()
         elif card.get("isReview"):
-            self.notify("No sessions on this PR yet.")
+            self.notify("No sessions on this PR yet; press n to start a review.")
         else:
             self.notify("No sessions on this issue yet; press n to start one.")
 
@@ -1314,6 +1348,10 @@ class BoardApp(App):
             subprocess.run(["open", self.current["url"]], check=False)
 
     def action_new(self) -> None:
+        if self.mode == "reviews":
+            if self.current and self.current.get("isReview"):
+                self.ask_review(self.current)
+            return
         card = self.current if self.current and "sessions" in self.current else None
         if not card:
             self.action_new_unlinked()
@@ -1341,6 +1379,28 @@ class BoardApp(App):
                 self.call_from_thread(self.action_refresh)
             except Exception as err:  # noqa: BLE001
                 self.call_from_thread(self.notify, f"Started, but could not move {card['key']} to In Progress: {err}", severity="error")
+        if attach:
+            try:
+                core.attach(sid, card["title"])
+            except Exception as err:  # noqa: BLE001
+                self.call_from_thread(self.notify, f"Could not attach: {err}", severity="error")
+
+    def ask_review(self, card: dict) -> None:
+        def go(answer: tuple[str, bool] | None) -> None:
+            if answer is not None:
+                self.start_review(card, answer[0], attach=answer[1])
+
+        self.push_screen(AskReview(f"New review session on {card['key']}"), go)
+
+    @work(thread=True)
+    def start_review(self, card: dict, custom: str, attach: bool = False) -> None:
+        try:
+            sid = core.new_review_session(card, custom)
+            self.call_from_thread(self.notify, f"Started {sid} reviewing {card['key']}")
+        except Exception as err:  # noqa: BLE001
+            self.call_from_thread(self.notify, f"Could not start: {err}", severity="error")
+            return
+        self.call_from_thread(self.action_refresh)
         if attach:
             try:
                 core.attach(sid, card["title"])

@@ -2273,7 +2273,7 @@ def test_tui_board_only_keys_do_nothing_in_review_view(monkeypatch):
             await pilot.pause()
             assert (app.mode, app.grouping, app.view, app.parent_filter) == ("reviews", "status", "board", None)
             assert len(app.screen_stack) == 1  # n opened no session box
-            assert not app.check_action("status", ()) and not app.check_action("new", ()) and app.check_action("open", ())
+            assert not app.check_action("status", ()) and app.check_action("open", ())
 
     asyncio.run(scenario())
 
@@ -2327,5 +2327,82 @@ def test_tui_review_card_selects_and_shows_body(monkeypatch):
             card = app.query_one(tui.ReviewItem)
             text = " ".join(str(label.render()) for label in card.query(tui.Label))
             assert "alice · " in text and "✓ CI" in text
+
+    asyncio.run(scenario())
+
+
+def test_review_prompt_skill_line_and_custom():
+    url = "https://github.com/acme/infra/pull/412"
+    assert core.review_prompt(url) == f"/code-review {url}"
+    assert core.review_prompt(url, "look at the migration") == f"look at the migration\n\n{url}"
+    assert core.review_prompt(url, f"check {url} please") == f"check {url} please"
+
+
+def test_new_review_session_starts_and_links_as_review(monkeypatch):
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    pr = {"key": "acme/infra#412", "url": "https://github.com/acme/infra/pull/412", "title": "Add a retry"}
+    assert core.new_review_session(pr) == "dddd4444"
+    argv = calls[-1]
+    assert argv[:4] == ["claude", "--bg", "--name", "review infra#412 Add a retry"] and argv[4] == "/code-review https://github.com/acme/infra/pull/412"
+    assert core.load_links() == {"dddd4444": ["review:acme/infra#412"]}
+    assert core.new_review_session(pr, "look at the migration") == "dddd4444"
+    assert calls[-1] == ["claude", "--bg", "look at the migration\n\nhttps://github.com/acme/infra/pull/412"]  # Claude Code names it
+
+
+def test_tui_n_on_review_card_runs_skill_by_default(monkeypatch):
+    from tavla import tui
+
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "down")
+            await pilot.pause()
+            assert app.current_key() == "pr:acme/infra#412"
+            await pilot.press("n")
+            await pilot.pause()
+            assert isinstance(app.screen, tui.AskReview)
+            assert app.screen.query_one("#attach-now", tui.Checkbox).value is False
+            assert app.screen.query_one("#prompt").disabled
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            assert not isinstance(app.screen, tui.AskReview)
+            started = [c for c in calls if c[:2] == ["claude", "--bg"]]
+            assert [c[-1] for c in started] == ["/code-review https://github.com/acme/infra/pull/412"]
+            assert core.load_links()["dddd4444"] == ["review:acme/infra#412"]
+
+    asyncio.run(scenario())
+
+
+def test_tui_n_on_review_card_custom_prompt(monkeypatch):
+    from tavla import tui
+
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "down", "n")
+            await pilot.pause()
+            assert isinstance(app.screen, tui.AskReview)
+            app.screen.query_one("#review-custom", tui.RadioButton).value = True
+            await pilot.pause()
+            await pilot.press("enter")  # custom with no text keeps the box open
+            await pilot.pause()
+            assert isinstance(app.screen, tui.AskReview) and not any(c[:2] == ["claude", "--bg"] for c in calls)
+            app.screen.query_one("#prompt").focus()
+            await pilot.press(*"look at the migration")
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            assert [c for c in calls if c[:2] == ["claude", "--bg"]] == [["claude", "--bg", "look at the migration\n\nhttps://github.com/acme/infra/pull/412"]]
+            assert core.load_links()["dddd4444"] == ["review:acme/infra#412"]
 
     asyncio.run(scenario())
