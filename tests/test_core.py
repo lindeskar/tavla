@@ -1697,6 +1697,36 @@ def test_load_reviews_without_query_calls_nothing(monkeypatch):
     assert "review search" not in GRAPHQL_CALLS
 
 
+def test_load_reviews_keeps_the_cache_when_github_gives_no_answer(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    core.load_reviews(False, [])
+    before = (core.CONFIG / "reviews-cache.json").read_text()
+    for body in ({}, {"errors": [{"message": "bad query"}]}):
+        monkeypatch.setattr(core, "graphql", lambda query, variables=None, body=body: body)
+        errors: list[str] = []
+        rows, fresh = core.load_reviews(True, errors)
+        assert [r["key"] for r in rows] == ["acme/infra#412", "acme/web#88"] and fresh is False and len(errors) == 1
+        assert (core.CONFIG / "reviews-cache.json").read_text() == before
+
+
+def test_load_reviews_force_bypasses_the_cache(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    core.load_reviews(False, [])
+    _, fresh = core.load_reviews(True, [])
+    assert fresh is True and GRAPHQL_CALLS.count("review search") == 2
+
+
+def test_load_reviews_lets_rate_limits_through(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+
+    def limited(query, variables=None):
+        raise core.RateLimited("graphql: API rate limit exceeded")
+
+    monkeypatch.setattr(core, "graphql", limited)
+    with pytest.raises(core.RateLimited):
+        core.load_reviews(False, [])
+
+
 def test_review_search_adds_is_pr():
     assert core.review_search("review-requested:@me") == "is:pr review-requested:@me"
     assert core.review_search("is:pr is:open") == "is:pr is:open"

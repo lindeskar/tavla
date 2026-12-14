@@ -505,12 +505,17 @@ def load_reviews(force: bool, errors: list[str], offline: bool = False) -> tuple
     if fresh or offline:
         return cached or [], False
     try:
-        nodes = (((graphql(REVIEW_SEARCH_QUERY, {"q": review_search(REVIEW_QUERY)}).get("data") or {}).get("search")) or {}).get("nodes") or []
+        body = graphql(REVIEW_SEARCH_QUERY, {"q": review_search(REVIEW_QUERY)})
+        search = (body.get("data") or {}).get("search")
+        if search is None:
+            first = (body.get("errors") or [{}])[0].get("message") or "no answer"
+            raise RuntimeError(f"review search: {first}"[:200])
     except RateLimited:
         raise
     except Exception as err:  # noqa: BLE001
         errors.append(str(err))
         return cached or [], False
+    nodes = search.get("nodes") or []
     rows = []
     for n in nodes:
         if not n or "number" not in n:
