@@ -2185,3 +2185,27 @@ def test_review_state_reads_empty_when_missing_or_unreadable():
     core.CONFIG.mkdir(parents=True, exist_ok=True)
     (core.CONFIG / "reviews.json").write_text("{not json")
     assert core.load_review_state() == {"inNeeds": None, "known": {}}
+
+
+def test_review_state_reads_empty_when_wrong_shape():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "reviews.json").write_text(json.dumps({"inNeeds": "a/b#1", "known": {"a/b#2": {"title": "no key"}}}))
+    assert core.load_review_state() == {"inNeeds": None, "known": {}}
+
+
+def test_board_keeps_reviews_when_review_state_cannot_be_saved(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+
+    def fail(state):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(core, "save_review_state", fail)
+    board = core.build_board()
+    assert board["cards"] and [c["key"] for c in board["reviews"]["needs"]] == ["acme/infra#412"]
+    assert any(e.startswith("reviews.json:") for e in board["errors"])
+
+
+def test_review_state_is_saved_without_leftover_files():
+    core.save_review_state({"inNeeds": ["a/b#1"], "known": {}})
+    assert [p.name for p in core.CONFIG.iterdir()] == ["reviews.json"]
+    assert core.load_review_state()["inNeeds"] == ["a/b#1"]

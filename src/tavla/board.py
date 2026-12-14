@@ -12,6 +12,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -763,21 +764,39 @@ def _fetch_refs(uniq: list[Ref], errors: list[str]) -> dict[str, dict]:
 def load_review_state() -> dict:
     """reviews.json: inNeeds, the keys last seen in Needs review (None before the first answer), and
     known, the last search row of each PR, kept so a PR that leaves the search can stay while reviewed."""
+    empty = {"inNeeds": None, "known": {}}
     try:
         state = json.loads((CONFIG / "reviews.json").read_text())
-        return {"inNeeds": state.get("inNeeds"), "known": state.get("known") or {}}
-    except FileNotFoundError, json.JSONDecodeError, AttributeError:
-        return {"inNeeds": None, "known": {}}
+    except FileNotFoundError, json.JSONDecodeError:
+        return empty
+    if not isinstance(state, dict):
+        return empty
+    in_needs, known = state.get("inNeeds"), state.get("known", {})
+    if not (in_needs is None or (isinstance(in_needs, list) and all(isinstance(k, str) for k in in_needs))):
+        return empty
+    if not (isinstance(known, dict) and all(isinstance(r, dict) and r.get("key") == k for k, r in known.items())):
+        return empty
+    return {"inNeeds": in_needs, "known": known}
 
 
 def save_review_state(state: dict) -> None:
+    """Written to a temp file and renamed over, so a reader never sees half a file (which reads as empty and reseeds inNeeds)."""
     CONFIG.mkdir(parents=True, exist_ok=True)
-    (CONFIG / "reviews.json").write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    fd, tmp = tempfile.mkstemp(dir=CONFIG, prefix=".reviews.json.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, CONFIG / "reviews.json")
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
-def build_reviews(rows: list[dict], sessions: list[dict], fresh: bool) -> dict:
+def build_reviews(rows: list[dict], sessions: list[dict], fresh: bool, errors: list[str] | None = None) -> dict:
     """Review cards in Needs review and Approved. A PR that left the search stays, from its last known
-    row, while a session on it is live or was touched within RECENT_S, as a finished issue does."""
+    row, while a session on it is live or was touched within RECENT_S, as a finished issue does.
+    A reviews.json that can't be saved is reported in errors, when given, rather than raised."""
     state = load_review_state()
     recent = now_ms() - RECENT_S * 1000
     in_search = {r["key"] for r in rows}
@@ -787,7 +806,12 @@ def build_reviews(rows: list[dict], sessions: list[dict], fresh: bool) -> dict:
 
     kept = {k: r for k, r in state["known"].items() if k not in in_search and any(s["kind"] != "idle" or s["updatedAt"] >= recent for s in sessions_on(k))}
     if fresh:
-        save_review_state({**state, "known": {**kept, **{r["key"]: r for r in rows}}})
+        try:
+            save_review_state({**state, "known": {**kept, **{r["key"]: r for r in rows}}})
+        except OSError as err:  # review state that can't be saved must not cost the board
+            if errors is None:
+                raise
+            errors.append(f"reviews.json: {err}")
     groups: dict[str, list[dict]] = {"needs": [], "approved": []}
     for row in [*rows, *kept.values()]:
         ss = sessions_on(row["key"])
@@ -975,7 +999,7 @@ def _build_board(force: bool, offline: bool) -> dict:
     return {
         "cards": cards,
         "unlinked": unlinked,
-        "reviews": build_reviews(review_rows, sessions, reviews_fresh),
+        "reviews": build_reviews(review_rows, sessions, reviews_fresh, errors),
         "reviewsFresh": reviews_fresh,
         "reviewsConfigured": bool(REVIEW_QUERY),
         "fetchedAt": now_ms(),
