@@ -14,6 +14,7 @@ JOBS = {
     "aaaa1111": {"name": "fix flaky deploy", "state": "blocked", "intent": "https://github.com/acme/infra/issues/7 look", "updatedAt": NOW, "cwd": "/Users/me/Code/my repo"},
     "bbbb2222": {"name": "chart bump", "state": "working", "intent": "bump it", "children": [{"kind": "pr", "href": "https://github.com/acme/charts/pull/40"}], "updatedAt": NOW},
     "cccc3333": {"name": "random question", "state": "done", "intent": "what is x", "output": {"result": "x is y"}, "updatedAt": NOW},
+    "rev1": {"name": "review infra change", "state": "idle", "intent": "/code-review https://github.com/acme/infra/pull/60", "updatedAt": NOW},
 }
 
 
@@ -138,7 +139,18 @@ def fake_graphql(query, variables=None):
                 "closedByPullRequestsReferences": {"nodes": [{"number": 50, "state": "OPEN", "url": f"https://github.com/{r}/pull/50", "repository": {"nameWithOwner": r}}] if rich else []},
             }  # fmt: skip
 
-        if repo == "charts":
+        if repo == "infra" and num == "60":
+            data[alias] = {
+                "issueOrPullRequest": {
+                    "__typename": "PullRequest",
+                    "number": 60,
+                    "state": "OPEN",
+                    "url": "https://github.com/acme/infra/pull/60",
+                    "repository": {"nameWithOwner": "acme/infra"},
+                    "closingIssuesReferences": {"nodes": [issue(5, "Reviewed change")]},
+                }
+            }
+        elif repo == "charts":
             data[alias] = {
                 "issueOrPullRequest": {
                     "__typename": "PullRequest",
@@ -2062,3 +2074,24 @@ def test_metadata_cached_without_a_parent_is_fetched_again_at_once():
     GRAPHQL_CALLS.clear()
     core.build_board()
     assert "refs" not in GRAPHQL_CALLS  # and then it is cached like the rest
+
+
+def test_review_session_places_no_issue_card():
+    board = core.build_board()
+    assert "acme/infra#5" not in {c["key"] for c in board["cards"]}
+    assert "rev1" not in {s["id"] for s in board["unlinked"]}
+
+
+def test_manual_review_link_is_not_an_issue_link():
+    core.link_review("aaaa1111", "acme/infra#7")
+    sess = next(s for s, _ in core.read_sessions(core.load_links(), []) if s["id"] == "aaaa1111")
+    assert sess["reviews"] == ["acme/infra#7"] and "acme/infra#7" not in sess["issues"]
+
+
+def test_work_session_keeps_card_when_same_pr_is_reviewed():
+    (core.JOBS / "rev2").mkdir()
+    (core.JOBS / "rev2" / "state.json").write_text(json.dumps({"name": "review chart bump", "state": "idle", "intent": "/code-review https://github.com/acme/charts/pull/40", "updatedAt": NOW}))
+    board = core.build_board()
+    card = next(c for c in board["cards"] if c["key"] == "acme/charts#3")
+    assert [s["id"] for s in card["sessions"]] == ["bbbb2222"]
+    assert "rev2" not in {s["id"] for s in board["unlinked"]}

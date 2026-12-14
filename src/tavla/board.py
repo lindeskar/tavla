@@ -41,6 +41,8 @@ UNLINKED_DAYS: float = 10
 REVIEW_QUERY = ""
 # The slash command a review session starts with, followed by the PR URL.
 REVIEW_SKILL = "/code-review"
+# A manual link to a PR under review, kept in links.json beside the issue keys.
+REVIEW_PREFIX = "review:"
 PROJECT_TTL_S = 300
 ASSIGNED_TTL_S = 300  # open issues assigned to me
 META_TTL_S = 600  # issue/PR metadata: labels, sub-issues, linked PRs, open state
@@ -255,6 +257,15 @@ def save_links(links: dict[str, list[str]]) -> None:
     (CONFIG / "links.json").write_text(json.dumps(links, indent=2, sort_keys=True) + "\n")
 
 
+def split_links(keys: list[str]) -> tuple[list[str], list[str]]:
+    """A session's manual links as (issue keys, PR keys under review, prefix stripped)."""
+    return [k for k in keys if not k.startswith(REVIEW_PREFIX)], [k.removeprefix(REVIEW_PREFIX) for k in keys if k.startswith(REVIEW_PREFIX)]
+
+
+def is_review_prompt(intent: str) -> bool:
+    return intent.startswith(REVIEW_SKILL + " ")
+
+
 # --- hidden issues -------------------------------------------------------------
 
 
@@ -374,8 +385,12 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
         except FileNotFoundError, NotADirectoryError, json.JSONDecodeError:
             continue
         pr_hrefs = [c["href"] for c in st.get("children") or [] if c.get("kind") == "pr" and c.get("href")]
-        refs = parse_refs(st.get("intent") or "") + parse_refs(" ".join(pr_hrefs))
-        explicit = links.get(d.name, [])
+        intent_refs = parse_refs(st.get("intent") or "")
+        explicit, reviews = split_links(links.get(d.name, []))
+        # A review session's prompt names the PR it reviews, not work toward that PR's issues.
+        if is_review_prompt(st.get("intent") or ""):
+            reviews, intent_refs = sorted({*reviews, *map(key_of, intent_refs)}), []
+        refs = intent_refs + parse_refs(" ".join(pr_hrefs))
         result = (st.get("output") or {}).get("result")
         raw.append(
             (
@@ -391,6 +406,7 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
                     "updatedAt": parse_time_ms(st.get("updatedAt") or st.get("createdAt")),
                     "refs": sorted({*map(key_of, refs), *explicit}),
                     "issues": list(explicit),
+                    "reviews": reviews,
                     "cwd": st.get("cwd") or "",
                     "isInteractive": False,
                 },
@@ -403,7 +419,7 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
             if a.get("kind") != "interactive" or not a.get("sessionId"):
                 continue
             sid = a["sessionId"][:8]
-            explicit = links.get(sid, [])
+            explicit, reviews = split_links(links.get(sid, []))
             state = a.get("status") or "unknown"
             raw.append(
                 (
@@ -419,6 +435,7 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
                         "updatedAt": a.get("startedAt") or 0,
                         "refs": list(explicit),
                         "issues": list(explicit),
+                        "reviews": reviews,
                         "cwd": a.get("cwd") or "",
                         "isInteractive": True,
                     },
@@ -810,7 +827,7 @@ def _build_board(force: bool, offline: bool) -> dict:
         if it["isBacklog"] and it["status"] != "Done":
             add_issue(it["key"], it["title"], it["url"], True, 0, True)
 
-    session_refs = [r for _, refs in raw for r in refs] + [r for keys in links.values() for k in keys if (r := ref_from_arg(k))]
+    session_refs = [r for _, refs in raw for r in refs] + [r for keys in links.values() for k in split_links(keys)[0] if (r := ref_from_arg(k))]
     # Issues known only from search or a project need their metadata too; one pass resolves everything.
     known_refs = [r for k in issues if (r := ref_from_arg(k))]
     infos = resolve_refs(session_refs + known_refs, errors, force, offline)
@@ -879,11 +896,11 @@ def _build_board(force: bool, offline: bool) -> dict:
         )
     liveness = {"needs": 0, "working": 1}
     cards.sort(key=lambda c: (liveness.get(c["sessionColumn"], 2), -c["updatedAt"]))
-    # Unlinked means on no card: no issue found, or its issue has no card (e.g. GitHub couldn't be asked).
+    # Unlinked means on no card: no issue found, or its issue has no card (e.g. GitHub couldn't be asked). A review session is in neither.
     on_card = {c["key"] for c in cards}
     unlinked_since = now_ms() - UNLINKED_DAYS * 86_400_000
     unlinked = sorted(
-        (s for s in sessions if not on_card.intersection(s["issues"]) and (s["kind"] != "idle" or s["updatedAt"] >= unlinked_since)),
+        (s for s in sessions if not on_card.intersection(s["issues"]) and not s["reviews"] and (s["kind"] != "idle" or s["updatedAt"] >= unlinked_since)),
         key=lambda s: -s["updatedAt"],
     )
     return {"cards": cards, "unlinked": unlinked, "fetchedAt": now_ms(), "errors": errors, "isOffline": False}
@@ -1228,6 +1245,10 @@ def link(session_id: str, issue_key: str) -> None:
     links = load_links()
     links[session_id] = sorted({*links.get(session_id, []), issue_key})
     save_links(links)
+
+
+def link_review(session_id: str, pr_key: str) -> None:
+    link(session_id, REVIEW_PREFIX + pr_key)
 
 
 def unlink(session_id: str, issue_key: str | None) -> None:
