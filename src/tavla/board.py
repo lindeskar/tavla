@@ -37,11 +37,24 @@ TERMINALS = {"iterm2": "iTerm2", "ghostty": "Ghostty"}
 TERMINAL = "ghostty" if os.environ.get("TERM_PROGRAM") == "ghostty" else "iterm2"
 # How long a finished session on no card stays listed under Unlinked.
 UNLINKED_DAYS: float = 10
+# GitHub search for the PRs waiting on my review (is:pr is added when missing); empty turns the review view off.
+REVIEW_QUERY = ""
+# The slash command a review session starts with, followed by the PR URL.
+REVIEW_SKILL = "/code-review"
 PROJECT_TTL_S = 300
 ASSIGNED_TTL_S = 300  # open issues assigned to me
 META_TTL_S = 600  # issue/PR metadata: labels, sub-issues, linked PRs, open state
+REVIEWS_TTL_S = 120  # the review search
 CLOSED_TTL_S = 900  # recently closed issues, which only a search shows
 CLOSED_DAYS = 30
+REVIEW_SEARCH_QUERY = """
+query($q: String!) {
+  search(type: ISSUE, query: $q, first: 100) { nodes { ... on PullRequest {
+    number title url body updatedAt reviewDecision author { login } repository { nameWithOwner }
+    labels(first: 20) { nodes { name color } }
+    commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } }
+}
+"""
 PROJECT_QUERY = """
 query($owner: String!, $number: Int!, $cursor: String) {
   repositoryOwner(login: $owner) { ... on ProjectV2Owner { projectV2(number: $number) {
@@ -90,8 +103,8 @@ Ref = tuple[str, str, int]
 
 
 def load_config() -> None:
-    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL and UNLINKED_DAYS from CONFIG/config.toml; a missing file leaves the defaults."""
-    global PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS
+    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY and REVIEW_SKILL from CONFIG/config.toml; a missing file leaves the defaults."""
+    global PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL
     path = CONFIG / "config.toml"
     try:
         cfg = tomllib.loads(path.read_text())
@@ -113,7 +126,12 @@ def load_config() -> None:
     days = cfg.get("unlinked_days", UNLINKED_DAYS)
     if isinstance(days, bool) or not isinstance(days, (int, float)) or days < 0:
         raise ValueError(f"{path}: unlinked_days must be a number of days, 0 or more, got {days!r}")
+    review = {k: cfg.get(k, default) for k, default in (("review_query", REVIEW_QUERY), ("review_skill", REVIEW_SKILL))}
+    wrong = [k for k, v in review.items() if not isinstance(v, str)]
+    if wrong:
+        raise ValueError(f"{path}: {wrong[0]} must be a string, got {review[wrong[0]]!r}")
     PROJECTS, ISSUE_REPOS, TERMINAL, UNLINKED_DAYS = projects, repos, terminal, days
+    REVIEW_QUERY, REVIEW_SKILL = review["review_query"], review["review_skill"]
     if cfg.get("session_dir"):
         SESSION_CWD = Path(str(cfg["session_dir"])).expanduser()
     THEME = str(cfg.get("theme") or THEME)
@@ -472,6 +490,47 @@ def load_assigned(force: bool, errors: list[str], offline: bool = False) -> list
         return cached or []
     write_cache("assigned-cache.json", items, errors)
     return items
+
+
+def review_search(query: str) -> str:
+    return query if "is:pr" in query.split() else f"is:pr {query}"
+
+
+def load_reviews(force: bool, errors: list[str], offline: bool = False) -> tuple[list[dict], bool]:
+    """The PRs matching REVIEW_QUERY, cached for REVIEWS_TTL_S, and whether GitHub answered in this call.
+    Offline, or when GitHub errs, the last answer is used whatever its age."""
+    if not REVIEW_QUERY:
+        return [], False
+    cached, fresh = read_cache("reviews-cache.json", REVIEWS_TTL_S, force, offline)
+    if fresh or offline:
+        return cached or [], False
+    try:
+        nodes = (((graphql(REVIEW_SEARCH_QUERY, {"q": review_search(REVIEW_QUERY)}).get("data") or {}).get("search")) or {}).get("nodes") or []
+    except RateLimited:
+        raise
+    except Exception as err:  # noqa: BLE001
+        errors.append(str(err))
+        return cached or [], False
+    rows = []
+    for n in nodes:
+        if not n or "number" not in n:
+            continue
+        rollup = ((((n.get("commits") or {}).get("nodes") or [{}])[0].get("commit") or {}).get("statusCheckRollup")) or {}
+        rows.append(
+            {
+                "key": key_of((*n["repository"]["nameWithOwner"].split("/", 1), n["number"])),
+                "url": n.get("url") or "",
+                "title": n.get("title") or "",
+                "body": n.get("body") or "",
+                "author": (n.get("author") or {}).get("login") or "",
+                "reviewDecision": n.get("reviewDecision") or "",
+                "updatedAt": parse_time_ms(n.get("updatedAt")),
+                "labels": [{"name": label["name"], "color": label.get("color") or ""} for label in (n.get("labels") or {}).get("nodes") or []],
+                "ci": rollup.get("state") or "",
+            }
+        )
+    write_cache("reviews-cache.json", rows, errors)
+    return rows, True
 
 
 def load_closed(force: bool, errors: list[str], offline: bool = False) -> list[dict]:

@@ -100,6 +100,19 @@ def fake_graphql(query, variables=None):
         options = [{"id": "opt-todo", "name": "Todo"}, {"id": "opt-progress", "name": "In progress"}, {"id": "opt-blocked", "name": "Blocked"}, {"id": "opt-done", "name": "Done"}]
         GRAPHQL_CALLS.append(f"status field {variables['owner']}")
         return {"data": {"repositoryOwner": {"projectV2": {"id": f"PVT_{variables['owner']}", "field": {"id": "PVTSSF_status", "options": options}}}}}
+    if "search(type: ISSUE" in query:
+        GRAPHQL_CALLS.append("review search")
+        assert variables["q"].startswith("is:pr")
+
+        def pr(repo, n, author, decision, state):
+            return {
+                "number": n, "title": f"Change {n}", "url": f"https://github.com/{repo}/pull/{n}", "body": "", "updatedAt": NOW, "reviewDecision": decision,
+                "author": {"login": author}, "repository": {"nameWithOwner": repo}, "labels": {"nodes": []},
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": state}}}]},
+            }  # fmt: skip
+
+        nodes = [pr("acme/infra", 412, "alice", None, "SUCCESS"), {}, pr("acme/web", 88, "bob", "APPROVED", "PENDING")]
+        return {"data": {"search": {"nodes": nodes}}}
     if "closedAt" in query and "projectV2" in query:
         GRAPHQL_CALLS.append(f"closed project {variables['owner']}")
         assert variables["filter"].startswith("is:closed is:issue updated:>=")
@@ -159,6 +172,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "TERMINAL", "iterm2")
     monkeypatch.setattr(core, "UNLINKED_DAYS", 10)
     monkeypatch.setattr(core, "STATUS_FIELDS", {})
+    monkeypatch.setattr(core, "REVIEW_QUERY", "")
+    monkeypatch.setattr(core, "REVIEW_SKILL", "/code-review")
     monkeypatch.setattr(core, "run", fake_run)
     monkeypatch.setattr(core, "graphql", fake_graphql)
     GRAPHQL_CALLS.clear()
@@ -1655,6 +1670,49 @@ def test_finished_unlinked_sessions_stay_listed_for_the_configured_number_of_day
     assert age(0.4) == ["cccc3333"] and age(1) == []
     (core.CONFIG / "config.toml").write_text('unlinked_days = "soon"\n')
     with pytest.raises(ValueError, match="unlinked_days must be a number of days"):
+        core.load_config()
+
+
+def test_load_reviews_maps_search_to_rows(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "is:open review-requested:@me -author:bot[bot]")
+    rows, fresh = core.load_reviews(False, [])
+    assert fresh is True
+    assert [r["key"] for r in rows] == ["acme/infra#412", "acme/web#88"]
+    assert {k: rows[0][k] for k in ("author", "reviewDecision", "ci")} == {"author": "alice", "reviewDecision": "", "ci": "SUCCESS"}
+    assert rows[1]["reviewDecision"] == "APPROVED"
+    assert GRAPHQL_CALLS.count("review search") == 1
+
+
+def test_load_reviews_uses_cache_within_ttl(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    core.load_reviews(False, [])
+    rows, fresh = core.load_reviews(False, [])
+    assert fresh is False and len(rows) == 2
+    assert GRAPHQL_CALLS.count("review search") == 1
+
+
+def test_load_reviews_without_query_calls_nothing(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "")
+    assert core.load_reviews(True, []) == ([], False)
+    assert "review search" not in GRAPHQL_CALLS
+
+
+def test_review_search_adds_is_pr():
+    assert core.review_search("review-requested:@me") == "is:pr review-requested:@me"
+    assert core.review_search("is:pr is:open") == "is:pr is:open"
+
+
+def test_load_config_reads_review_keys():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "config.toml").write_text('review_query = "review-requested:@me"\nreview_skill = "/my-review"\n')
+    core.load_config()
+    assert (core.REVIEW_QUERY, core.REVIEW_SKILL) == ("review-requested:@me", "/my-review")
+
+
+def test_load_config_rejects_non_string_review_query():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "config.toml").write_text("review_query = 3\n")
+    with pytest.raises(ValueError, match="review_query"):
         core.load_config()
 
 
