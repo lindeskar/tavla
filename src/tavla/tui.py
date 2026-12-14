@@ -119,6 +119,13 @@ def short_ref(key: str, near: str = "") -> str:
     return f"#{num}" if near and repo == near.split("#")[0] else f"{repo.split('/', 1)[1]} #{num}"
 
 
+def alert_text(cards: list[dict]) -> str:
+    """The desktop alert for PRs newly in Needs review. A title is someone else's text and goes into a
+    terminal escape sequence, so control characters are dropped."""
+    text = f"Review requested: {short_ref(cards[0]['key'])} {cards[0]['title']}" if len(cards) == 1 else f"{len(cards)} PRs need your review"
+    return "".join(ch for ch in text if ord(ch) >= 0x20 and ord(ch) != 0x7F)[:200]
+
+
 parent_slots: dict[str, int] = {}
 parent_keys: list[str] = []  # the parents on the board in a fixed order: the first nine answer to the keys 1-9
 
@@ -930,9 +937,23 @@ class BoardApp(App):
     async def apply(self, data: dict) -> None:
         self.loading = False
         await self.show_board(data)
+        if data.get("reviewsFresh"):  # not the cached startup draw, nor a build that reused the search cache
+            try:
+                alerts = core.take_review_alerts(data["reviews"]["needs"])
+            except OSError as err:
+                self.notify(f"Could not save reviews.json: {err}", severity="error")
+            else:
+                if alerts:
+                    self.desktop_alert(alert_text(alerts))
         if self.refresh_queued is not None:
             force, self.refresh_queued = self.refresh_queued, None
             self.action_refresh(force)
+
+    def desktop_alert(self, text: str) -> None:
+        """OSC 9 is the terminal's own notification (iTerm2, Ghostty); the toast covers the rest."""
+        if self._driver is not None and not self.is_headless:
+            self._driver.write(f"\x1b]9;{text}\x07")
+        self.notify(text)
 
     def update_status(self) -> None:
         d = self.data

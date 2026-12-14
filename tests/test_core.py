@@ -2218,6 +2218,99 @@ def review_app(monkeypatch, query="review-requested:@me"):
     return tui.BoardApp()
 
 
+def test_alert_text_one_and_many():
+    from tavla import tui
+
+    one = [{"key": "acme/infra#412", "title": "Add retry"}]
+    assert tui.alert_text(one) == "Review requested: infra #412 Add retry"
+    assert tui.alert_text(one * 3) == "3 PRs need your review"
+
+
+def test_alert_text_strips_control_characters_and_cuts_length():
+    from tavla import tui
+
+    text = tui.alert_text([{"key": "a/b#1", "title": "x\x1b]0;pwned\x07y\n\x7f"}])
+    assert not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+    assert len(tui.alert_text([{"key": "a/b#1", "title": "t" * 500}])) == 200
+
+
+def test_desktop_alert_writes_osc9_only_with_a_real_driver(monkeypatch):
+    from tavla import tui
+
+    app = tui.BoardApp()
+    notes, written = [], []
+    monkeypatch.setattr(app, "notify", lambda text, **kw: notes.append(text))
+    app.desktop_alert("hi")  # no driver yet
+    assert notes == ["hi"]
+    monkeypatch.setattr(app, "_driver", type("D", (), {"is_headless": False, "write": lambda self, d: written.append(d)})())
+    app.desktop_alert("hi")
+    assert written == ["\x1b]9;hi\x07"] and notes == ["hi", "hi"]
+    monkeypatch.setattr(app, "_driver", type("D", (), {"is_headless": True, "write": lambda self, d: written.append(d)})())
+    app.desktop_alert("hi")
+    assert written == ["\x1b]9;hi\x07"]
+
+
+def alert_app(monkeypatch):
+    app = review_app(monkeypatch)
+    alerts = []
+    monkeypatch.setattr(app, "desktop_alert", alerts.append)
+    return app, alerts
+
+
+def test_tui_alerts_once_for_new_needs_review(monkeypatch):
+    app, alerts = alert_app(monkeypatch)
+    core.save_review_state({**core.load_review_state(), "inNeeds": []})
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+    asyncio.run(scenario())
+    assert len(alerts) == 1 and alerts[0].startswith("Review requested: infra #412 ")
+
+
+def test_tui_no_alert_from_cached_board(monkeypatch):
+    core.REVIEW_QUERY = "review-requested:@me"
+    core.build_board()  # fills the caches and seeds the alert set
+    cache = json.loads((core.CONFIG / "reviews-cache.json").read_text())
+    cache["items"].append({**cache["items"][0], "key": "acme/infra#999", "number": 999})
+    (core.CONFIG / "reviews-cache.json").write_text(json.dumps(cache))
+    app, alerts = alert_app(monkeypatch)
+    drawn = []
+    real_show = app.show_board
+    monkeypatch.setattr(app, "show_board", lambda data: drawn.append([c["key"] for c in data["reviews"]["needs"]]) or real_show(data))
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+    asyncio.run(scenario())
+    assert any("acme/infra#999" in keys for keys in drawn)
+    assert alerts == []
+
+
+def test_tui_unwritable_review_state_is_a_toast_not_a_crash(monkeypatch):
+    app, alerts = alert_app(monkeypatch)
+    toasts = []
+    monkeypatch.setattr(app, "notify", lambda text, **kw: toasts.append((text, kw.get("severity"))))
+
+    def refuse(needs):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(core, "take_review_alerts", refuse)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.data["fetchedAt"]  # the board still drew
+
+    asyncio.run(scenario())
+    assert alerts == [] and any(sev == "error" and "read-only" in t for t, sev in toasts)
+
+
 def test_tui_R_shows_review_columns_and_back(monkeypatch):
     app = review_app(monkeypatch)
 
