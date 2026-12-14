@@ -757,6 +757,72 @@ def _fetch_refs(uniq: list[Ref], errors: list[str]) -> dict[str, dict]:
     return out
 
 
+# --- review requests -----------------------------------------------------------
+
+
+def load_review_state() -> dict:
+    """reviews.json: inNeeds, the keys last seen in Needs review (None before the first answer), and
+    known, the last search row of each PR, kept so a PR that leaves the search can stay while reviewed."""
+    try:
+        state = json.loads((CONFIG / "reviews.json").read_text())
+        return {"inNeeds": state.get("inNeeds"), "known": state.get("known") or {}}
+    except FileNotFoundError, json.JSONDecodeError, AttributeError:
+        return {"inNeeds": None, "known": {}}
+
+
+def save_review_state(state: dict) -> None:
+    CONFIG.mkdir(parents=True, exist_ok=True)
+    (CONFIG / "reviews.json").write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+def build_reviews(rows: list[dict], sessions: list[dict], fresh: bool) -> dict:
+    """Review cards in Needs review and Approved. A PR that left the search stays, from its last known
+    row, while a session on it is live or was touched within RECENT_S, as a finished issue does."""
+    state = load_review_state()
+    recent = now_ms() - RECENT_S * 1000
+    in_search = {r["key"] for r in rows}
+
+    def sessions_on(key: str) -> list[dict]:
+        return sorted((s for s in sessions if key in s.get("reviews", [])), key=lambda s: -s["updatedAt"])
+
+    kept = {k: r for k, r in state["known"].items() if k not in in_search and any(s["kind"] != "idle" or s["updatedAt"] >= recent for s in sessions_on(k))}
+    if fresh:
+        save_review_state({**state, "known": {**kept, **{r["key"]: r for r in rows}}})
+    groups: dict[str, list[dict]] = {"needs": [], "approved": []}
+    for row in [*rows, *kept.values()]:
+        ss = sessions_on(row["key"])
+        kinds = {s["kind"] for s in ss}
+        approved = row.get("reviewDecision") == "APPROVED"
+        groups["approved" if approved else "needs"].append(
+            {
+                **row,
+                "isReview": True,
+                "inSearch": row["key"] in in_search,
+                "status": "Approved" if approved else "Needs review",
+                "sessions": ss,
+                "pastSessions": [],
+                "parent": None,
+                "prs": [],
+                "subIssues": {"total": 0, "completed": 0},
+                "isOpen": True,
+                "sessionColumn": "needs" if "needs" in kinds else "working" if "working" in kinds else "idle" if ss else "backlog",
+            }
+        )
+    for cards in groups.values():
+        cards.sort(key=lambda c: -c["updatedAt"])
+    return groups
+
+
+def take_review_alerts(needs: list[dict]) -> list[dict]:
+    """The Needs review cards from the search that were not there last time; the first answer only seeds
+    the set. A PR that leaves Needs review and comes back alerts again."""
+    state = load_review_state()
+    current = [c for c in needs if c.get("inSearch")]
+    seen = state["inNeeds"]
+    save_review_state({**state, "inNeeds": [c["key"] for c in current]})
+    return [] if seen is None else [c for c in current if c["key"] not in seen]
+
+
 # --- board -------------------------------------------------------------------
 
 
@@ -788,15 +854,17 @@ def cached_board() -> dict:
 def _build_board(force: bool, offline: bool) -> dict:
     errors: list[str] = []
     links = load_links()
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(5) as pool:
         f_sessions = pool.submit(read_sessions, links, errors)
         f_assigned = pool.submit(load_assigned, force, errors, offline)
         f_projects = pool.submit(load_projects, force, errors, offline)
         f_closed = pool.submit(load_closed, force, errors, offline)
+        f_reviews = pool.submit(load_reviews, force, errors, offline)
         raw = f_sessions.result()
         assigned = f_assigned.result()
         project_items = f_projects.result()
         closed = f_closed.result()
+        review_rows, reviews_fresh = f_reviews.result()
 
     issues: dict[str, dict] = {}
 
@@ -904,7 +972,16 @@ def _build_board(force: bool, offline: bool) -> dict:
         (s for s in sessions if not on_card.intersection(s["issues"]) and not s["reviews"] and (s["kind"] != "idle" or s["updatedAt"] >= unlinked_since)),
         key=lambda s: -s["updatedAt"],
     )
-    return {"cards": cards, "unlinked": unlinked, "fetchedAt": now_ms(), "errors": errors, "isOffline": False}
+    return {
+        "cards": cards,
+        "unlinked": unlinked,
+        "reviews": build_reviews(review_rows, sessions, reviews_fresh),
+        "reviewsFresh": reviews_fresh,
+        "reviewsConfigured": bool(REVIEW_QUERY),
+        "fetchedAt": now_ms(),
+        "errors": errors,
+        "isOffline": False,
+    }
 
 
 def columns(grouping: str) -> list[tuple[str, str]]:

@@ -2116,3 +2116,72 @@ def test_manual_review_link_places_no_issue_card(pr, monkeypatch):
     assert not any("issueOrPullRequest(number: 60)" in q for q in queries)  # the reviewed PR is not resolved for issues
     assert "acme/infra#5" not in {c["key"] for c in board["cards"]}
     assert "rev1" not in {s["id"] for s in board["unlinked"]}
+
+
+def needs_card(key, in_search=True):
+    return {"key": key, "inSearch": in_search}
+
+
+def test_reviews_grouped_needs_and_approved(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    board = core.build_board()
+    reviews = board["reviews"]
+    assert [c["key"] for c in reviews["needs"]] == ["acme/infra#412"] and [c["key"] for c in reviews["approved"]] == ["acme/web#88"]
+    assert all(c["isReview"] and c["inSearch"] for c in reviews["needs"] + reviews["approved"])
+    assert (reviews["needs"][0]["status"], reviews["approved"][0]["status"]) == ("Needs review", "Approved")
+    assert board["reviewsFresh"] is True and board["reviewsConfigured"] is True
+
+
+def test_review_with_live_session_stays_after_leaving_search(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    job = core.JOBS / "rev412"
+    job.mkdir()
+    (job / "state.json").write_text(json.dumps({"name": "review infra 412", "state": "working", "intent": "/code-review https://github.com/acme/infra/pull/412", "updatedAt": NOW}))
+    first = core.build_board()["reviews"]["needs"]
+    assert [c["key"] for c in first] == ["acme/infra#412"] and [s["id"] for s in first[0]["sessions"]] == ["rev412"]
+    assert first[0]["sessionColumn"] == "working"
+
+    def without_412(query, variables=None):
+        body = fake_graphql(query, variables)
+        if "search(type: ISSUE" in query:
+            body["data"]["search"]["nodes"] = [n for n in body["data"]["search"]["nodes"] if n.get("number") != 412]
+        return body
+
+    monkeypatch.setattr(core, "graphql", without_412)
+    kept = core.build_board(force=True)["reviews"]["needs"]
+    assert [(c["key"], c["inSearch"]) for c in kept] == [("acme/infra#412", False)]
+    old = (datetime.now(UTC) - timedelta(seconds=core.RECENT_S + 60)).isoformat()
+    (job / "state.json").write_text(json.dumps({"name": "review infra 412", "state": "idle", "intent": "/code-review https://github.com/acme/infra/pull/412", "updatedAt": old}))
+    assert core.build_board(force=True)["reviews"]["needs"] == []
+
+
+def test_first_review_answer_seeds_without_alert():
+    assert core.take_review_alerts([needs_card("acme/infra#412")]) == []
+    assert core.load_review_state()["inNeeds"] == ["acme/infra#412"]
+
+
+def test_review_alerts_on_entry_and_reentry():
+    core.take_review_alerts([needs_card("a/b#1")])
+    assert [c["key"] for c in core.take_review_alerts([needs_card("a/b#1"), needs_card("a/b#2")])] == ["a/b#2"]
+    core.take_review_alerts([needs_card("a/b#2")])  # #1 left Needs review
+    assert [c["key"] for c in core.take_review_alerts([needs_card("a/b#1"), needs_card("a/b#2")])] == ["a/b#1"]
+
+
+def test_review_alerts_ignore_cards_out_of_search():
+    core.take_review_alerts([])
+    assert core.take_review_alerts([needs_card("a/b#3", in_search=False)]) == []
+
+
+def test_cached_board_reviews_are_not_fresh(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    core.build_board()
+    board = core.cached_board()
+    assert board["reviewsFresh"] is False
+    assert [c["key"] for c in board["reviews"]["needs"]] == ["acme/infra#412"]
+
+
+def test_review_state_reads_empty_when_missing_or_unreadable():
+    assert core.load_review_state() == {"inNeeds": None, "known": {}}
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "reviews.json").write_text("{not json")
+    assert core.load_review_state() == {"inNeeds": None, "known": {}}
