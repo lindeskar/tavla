@@ -84,7 +84,8 @@ CI_CHIP = {"SUCCESS": "[$success]✓ CI[/]", "FAILURE": "[$error]✗ CI[/]", "ER
 
 
 def review_indicator(reviews: dict) -> str:
-    n, m = len(reviews["needs"]), len(reviews["approved"])
+    """Counts only PRs still in the search: one kept for its session or recent review is not waiting on you."""
+    n, m = (sum(1 for c in reviews[k] if c.get("inSearch")) for k in ("needs", "approved"))
     if not n and not m:
         return ""
     text = f"reviews {n} (+{m} approved)"
@@ -121,8 +122,9 @@ def short_ref(key: str, near: str = "") -> str:
 
 def alert_text(cards: list[dict]) -> str:
     """The desktop alert for PRs newly in Needs review. A title is someone else's text and goes into a
-    terminal escape sequence, so control characters are dropped."""
-    text = f"Review requested: {short_ref(cards[0]['key'])} {cards[0]['title']}" if len(cards) == 1 else f"{len(cards)} PRs need your review"
+    terminal escape sequence, so control characters are dropped. It never starts with a digit: Ghostty reads
+    OSC 9;<digits> as a ConEmu sequence and shows nothing."""
+    text = f"Review requested: {short_ref(cards[0]['key'])} {cards[0]['title']}" if len(cards) == 1 else f"Review requests: {len(cards)} PRs need your review"
     return "".join(ch for ch in text if not (ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F))[:200]
 
 
@@ -865,6 +867,7 @@ class BoardApp(App):
         self.selection_list: ListView | None = None  # the board list current was picked in
         self.loading = False
         self.refresh_queued: bool | None = None  # a refresh asked for mid-load, and whether it forces
+        self.rebuilding = False  # columns are being remounted: a refresh landing now is drawn by the fill that follows
         self.signatures: dict[str, str] = {}  # what each list last drew, so an unchanged one is left alone
         self.body_shown: str | None = None
 
@@ -923,7 +926,7 @@ class BoardApp(App):
         try:
             data = core.build_board(force)
         except Exception as err:  # noqa: BLE001
-            data = {**self.data, "errors": [str(err)]}
+            data = {**self.data, "errors": [str(err)], "reviewsFresh": False}
         self.call_from_thread(self.apply, data)
 
     async def show_board(self, data: dict) -> None:
@@ -989,6 +992,13 @@ class BoardApp(App):
         return [*core.columns(self.grouping), ("unlinked", "Unlinked")]
 
     async def build_columns(self) -> None:
+        self.rebuilding = True
+        try:
+            await self.mount_columns()
+        finally:
+            self.rebuilding = False
+
+    async def mount_columns(self) -> None:
         box = self.query_one("#columns", Columns)
         await box.remove_children()
         self.signatures = {k: v for k, v in self.signatures.items() if k == "sessions"}
@@ -1080,6 +1090,8 @@ class BoardApp(App):
         await self.show_detail()
 
     async def fill_columns(self) -> None:
+        if self.rebuilding:
+            return
         keep = self.current_key()
         if self.view == "list" and self.mode == "board":
             await self.fill_list(keep)

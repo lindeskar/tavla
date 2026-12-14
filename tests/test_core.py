@@ -2231,7 +2231,8 @@ def test_alert_text_one_and_many():
 
     one = [{"key": "acme/infra#412", "title": "Add retry"}]
     assert tui.alert_text(one) == "Review requested: infra #412 Add retry"
-    assert tui.alert_text(one * 3) == "3 PRs need your review"
+    assert tui.alert_text(one * 3) == "Review requests: 3 PRs need your review"
+    assert not tui.alert_text(one * 12)[0].isdigit()  # Ghostty reads OSC 9;12 as a ConEmu sequence and shows nothing
 
 
 def test_alert_text_strips_control_characters_and_cuts_length():
@@ -2379,9 +2380,61 @@ def test_tui_status_line_counts_reviews_on_board(monkeypatch):
             assert "review view" in status and "reviews 1 (+1 approved)" in status
 
     assert tui.review_indicator({"needs": [], "approved": []}) == ""
-    assert tui.review_indicator({"needs": [], "approved": [{}]}) == "reviews 0 (+1 approved)"
-    assert tui.review_indicator({"needs": [{}], "approved": []}) == "[$warning]reviews 1 (+0 approved)[/]"
+    assert tui.review_indicator({"needs": [], "approved": [needs_card("a/b#1")]}) == "reviews 0 (+1 approved)"
+    assert tui.review_indicator({"needs": [needs_card("a/b#1")], "approved": []}) == "[$warning]reviews 1 (+0 approved)[/]"
     asyncio.run(scenario())
+
+
+def test_tui_status_line_counts_only_prs_still_in_the_search():
+    from tavla import tui
+
+    kept = needs_card("a/b#1", in_search=False)
+    assert tui.review_indicator({"needs": [kept], "approved": [kept]}) == ""
+    assert tui.review_indicator({"needs": [kept, needs_card("a/b#2")], "approved": [kept]}) == "[$warning]reviews 1 (+0 approved)[/]"
+
+
+def test_tui_refresh_during_column_rebuild_is_drawn_after_it(monkeypatch):
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            data = app.data
+            # R mid-rebuild: the mode has changed and the review columns are not mounted yet when the refresh lands.
+            app.mode, app.rebuilding = "reviews", True
+            await app.apply(data)
+            app.rebuilding = False
+            await app.build_columns()
+            await app.fill_columns()
+            await pilot.pause()
+            assert [app.item_key(it) for it in app.query_one("#col-review-approved").children] == ["pr:acme/web#88"]
+
+    asyncio.run(scenario())
+
+
+def test_tui_failed_refresh_does_not_alert_again(monkeypatch):
+    app, alerts = alert_app(monkeypatch)
+    taken = []
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.data["reviewsFresh"]
+
+            def fail(force=False):
+                raise RuntimeError("gh down")
+
+            monkeypatch.setattr(core, "build_board", fail)
+            monkeypatch.setattr(core, "take_review_alerts", lambda needs: taken.append(needs) or [])
+            app.action_refresh()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.data["errors"] == ["gh down"]
+
+    asyncio.run(scenario())
+    assert taken == [] and alerts == []
 
 
 def test_tui_board_only_keys_do_nothing_in_review_view(monkeypatch):
