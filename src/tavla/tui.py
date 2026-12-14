@@ -80,6 +80,17 @@ def pr_color(state: str) -> str:
     return "$success" if state == "OPEN" else MERGED if state == "MERGED" else "$text-muted"
 
 
+CI_CHIP = {"SUCCESS": "[$success]✓ CI[/]", "FAILURE": "[$error]✗ CI[/]", "ERROR": "[$error]✗ CI[/]", "PENDING": "[$warning]◷ CI[/]", "EXPECTED": "[$warning]◷ CI[/]"}
+
+
+def review_indicator(reviews: dict) -> str:
+    n, m = len(reviews["needs"]), len(reviews["approved"])
+    if not n and not m:
+        return ""
+    text = f"reviews {n} (+{m} approved)"
+    return f"[$warning]{text}[/]" if n else text
+
+
 def pr_chip(prs: list[dict]) -> str:
     if not prs:
         return ""
@@ -230,6 +241,30 @@ class CardItem(ListItem):
         super().__init__(*rows, classes=" ".join(classes))
 
 
+class ReviewItem(ListItem):
+    """A PR waiting on your review, in the review view."""
+
+    def __init__(self, card: dict) -> None:
+        self.card = card
+        rows = [
+            Label(escape(card["title"]), classes="card-title"),
+            Horizontal(IssueLink(short_ref(card["key"]), url=card["url"], tooltip="Open on GitHub"), classes="card-ref"),
+            Label(f"[$text-muted]{escape(card['author'])} · {core.ago(card['updatedAt'])}[/]"),
+        ]
+        if meta := "  ".join(p for p in (session_chip(card), CI_CHIP.get(card["ci"], "")) if p):
+            rows.append(Label(meta, classes="card-meta"))
+        if labels := labels_line(card):
+            rows.append(Label(labels, classes="card-labels"))
+        super().__init__(*rows, classes="card has-session" if card["sessions"] else "card")
+
+
+class Notice(ListItem):
+    """A column's only row when it has nothing to list but what to do about it; disabled so the cursor steps over it."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(Label(text, classes="card-meta"), classes="card", disabled=True)
+
+
 class SessItem(ListItem):
     """A compact session card in the Unlinked column."""
 
@@ -367,7 +402,7 @@ class CardList(ListView):
             super().action_cursor_up()
 
     def _on_list_item__child_clicked(self, event: ListItem._ChildClicked) -> None:
-        if not isinstance(event.item, (CardItem, CardRow)):
+        if not isinstance(event.item, (CardItem, CardRow, ReviewItem)):
             return  # ListView's own handler runs next and selects it
         event.prevent_default()
         event.stop()
@@ -645,7 +680,10 @@ class PickStatus(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-BOARD_ACTIONS = {"search", "attach", "new", "new_unlinked", "new_issue", "open", "status", "link", "unlink", "stop_delete", "hide", "show_hidden", "group", "view", "parent", "refresh", "back"}
+# Issue and layout keys, which do nothing in the review view.
+BOARD_ONLY = {"status", "link", "unlink", "hide", "show_hidden", "group", "view", "parent"}
+BOARD_ACTIONS = BOARD_ONLY | {"search", "attach", "new", "new_unlinked", "new_issue", "open", "stop_delete", "refresh", "back", "reviews"}
+REVIEW_COLUMNS = [("review-needs", "Needs review"), ("review-approved", "Approved")]
 
 
 CARD_CSS = """
@@ -765,6 +803,7 @@ class BoardApp(App):
         Binding("v", "view", "View"),
         Binding("1", "parent(1)", "Parent", key_display="1-9"),
         *(Binding(str(n), f"parent({n})", f"Parent {n}", show=False) for n in range(2, 10)),
+        Binding("R", "reviews", "Reviews"),
         Binding("r", "refresh(True)", "Refresh", show=False),
         Binding("escape", "back", "Back", show=False),
         Binding("q", "quit", "Quit"),
@@ -774,11 +813,12 @@ class BoardApp(App):
         super().__init__()
         self.grouping = "status"
         self.view = "board"
+        self.mode = "board"  # or "reviews", the review view shown in place of the board
         self.filter = ""
         self.parent_filter: str | None = None  # the key of the parent issue picked with 1-9
         self.hidden = core.load_hidden()  # issue keys hidden from the board, kept in hidden.json
         self.show_hidden = False
-        self.data: dict = {"cards": [], "unlinked": [], "fetchedAt": 0, "errors": []}
+        self.data: dict = {"cards": [], "unlinked": [], "reviews": {"needs": [], "approved": []}, "reviewsConfigured": bool(core.REVIEW_QUERY), "fetchedAt": 0, "errors": []}
         self.current: dict | None = None  # the highlighted card or unlinked session
         self.selection_list: ListView | None = None  # the board list current was picked in
         self.loading = False
@@ -814,7 +854,10 @@ class BoardApp(App):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         # Letters pressed on a dialog's radio set or checkbox bubble up to the app; only its own keys apply there.
-        return not (isinstance(self.screen, ModalScreen) and action in BOARD_ACTIONS)
+        if isinstance(self.screen, ModalScreen) and action in BOARD_ACTIONS:
+            return False
+        # n starts a session on an issue, which a review card is not.
+        return not (self.mode == "reviews" and (action in BOARD_ONLY or action == "new"))
 
     # --- data ------------------------------------------------------------------
 
@@ -860,6 +903,15 @@ class BoardApp(App):
     def update_status(self) -> None:
         d = self.data
         state = "refreshing…" if self.loading else f"updated {core.ago(d['fetchedAt'])} ago" if d["fetchedAt"] else "loading…"
+        errors = f"  ·  [$error]{len(d['errors'])} error(s): {escape(fit(d['errors'][0], 90))}[/]" if d["errors"] else ""
+        counts = review_indicator(d["reviews"]) if d["reviewsConfigured"] else ""
+        if self.mode == "reviews":
+            group = "review view" + (f"  ·  {counts}" if counts else "")
+            if self.filter and d["reviewsConfigured"]:
+                prs = [*d["reviews"]["needs"], *d["reviews"]["approved"]]
+                group += f"  ·  filter [$accent]{escape(self.filter)}[/]: {len(self.visible(prs))} of {plural(len(prs), 'PR')}"
+            self.query_one("#status", Static).update(f"{group}  ·  {state}{errors}")
+            return
         group = f"{self.view} view  ·  grouped by {GROUPINGS[self.grouping]}"
         if self.parent_filter:
             title = next(c["parent"]["title"] for c in d["cards"] if (c.get("parent") or {}).get("key") == self.parent_filter)
@@ -870,19 +922,22 @@ class BoardApp(App):
             group += f"  ·  {text}{shown} of {plural(len(d['cards']), 'issue')}"
         if n_hidden := sum(1 for c in d["cards"] if c["key"] in self.hidden):
             group += f"  ·  {n_hidden} hidden ({'shown, ' if self.show_hidden else ''}H toggles)"
-        errors = f"  ·  [$error]{len(d['errors'])} error(s): {escape(fit(d['errors'][0], 90))}[/]" if d["errors"] else ""
+        if counts:
+            group += f"  ·  {counts}"
         self.query_one("#status", Static).update(f"{group}  ·  {state}{errors}")
 
     # --- layout ----------------------------------------------------------------
 
     def column_specs(self) -> list[tuple[str, str]]:
+        if self.mode == "reviews":
+            return REVIEW_COLUMNS if self.data["reviewsConfigured"] else [("reviews", "Reviews")]
         return [*core.columns(self.grouping), ("unlinked", "Unlinked")]
 
     async def build_columns(self) -> None:
         box = self.query_one("#columns", Columns)
         await box.remove_children()
         self.signatures = {k: v for k, v in self.signatures.items() if k == "sessions"}
-        if self.view == "list":
+        if self.view == "list" and self.mode == "board":
             head = Horizontal(*(Label(t, classes=c) for t, c in zip(LIST_HEADER, LIST_CELLS)), classes="list-head")
             await box.mount(Vertical(head, GroupedList(id="col-list", classes="cards"), classes="col list"))
         else:
@@ -935,6 +990,11 @@ class BoardApp(App):
         return rows
 
     def groups(self) -> list[dict]:
+        if self.mode == "reviews":
+            if not self.data["reviewsConfigured"]:
+                return [{"id": "reviews", "cards": [{"notice": "Add review_query to config.toml to list review requests."}]}]
+            reviews = self.data["reviews"]
+            return [{"id": col_id, "title": title, "cards": self.visible(reviews[col_id.removeprefix("review-")])} for col_id, title in REVIEW_COLUMNS]
         cards = [{**c, "hidden": True} if c["key"] in self.hidden else c for c in self.visible(self.data["cards"])]
         if not self.show_hidden:
             cards = [c for c in cards if not c.get("hidden")]
@@ -966,7 +1026,7 @@ class BoardApp(App):
 
     async def fill_columns(self) -> None:
         keep = self.current_key()
-        if self.view == "list":
+        if self.view == "list" and self.mode == "board":
             await self.fill_list(keep)
             return
         for group in self.groups():
@@ -974,9 +1034,11 @@ class BoardApp(App):
             lv = self.query_one(f"#col-{col_id}", ListView)
             if col_id == "unlinked":
                 await self.replace_items(lv, rows, SessItem, keep)
+            elif self.mode == "reviews":
+                await self.replace_items(lv, rows, lambda r: Notice(r["notice"]) if "notice" in r else ReviewItem(r), keep)
             else:
                 await self.replace_items(lv, with_divider(rows, self.grouping), lambda c: Divider(c) if "divider" in c else CardItem(c, self.grouping), keep)
-            self.query_one(f"#count-{col_id}", Label).update(str(len(rows)))
+            self.query_one(f"#count-{col_id}", Label).update(str(sum("notice" not in r for r in rows)))
             self.query_one(f"#header-{col_id}", Horizontal).set_class(self.group_alert(col_id, rows), "alert")
         await self.show_detail()
 
@@ -984,6 +1046,8 @@ class BoardApp(App):
     def item_key(item: ListItem | None) -> str | None:
         if isinstance(item, (CardItem, CardRow)):
             return f"card:{item.card['key']}"
+        if isinstance(item, ReviewItem):
+            return f"pr:{item.card['key']}"
         if isinstance(item, (SessItem, SessRow, SessDetailRow)):
             return f"sess:{item.sess['id']}"
         return None
@@ -991,7 +1055,7 @@ class BoardApp(App):
     @staticmethod
     def payload(item: ListItem | None) -> dict | None:
         """The card or unlinked session a board row stands for."""
-        if isinstance(item, (CardItem, CardRow)):
+        if isinstance(item, (CardItem, CardRow, ReviewItem)):
             return item.card
         if isinstance(item, (SessItem, SessRow)):
             return item.sess
@@ -1002,7 +1066,10 @@ class BoardApp(App):
         cur = self.current
         if not cur:
             return None
-        if "sessions" in cur:
+        if cur.get("isReview"):
+            reviews = self.data["reviews"]
+            fresh = next((c for c in [*reviews["needs"], *reviews["approved"]] if c["key"] == cur["key"]), None)
+        elif "sessions" in cur:
             fresh = next((c for c in self.data["cards"] if c["key"] == cur["key"]), None)
         else:
             fresh = next((s for s in self.data["unlinked"] if s["id"] == cur["id"]), None)
@@ -1014,7 +1081,9 @@ class BoardApp(App):
     def current_key(self) -> str | None:
         if not self.current:
             return None
-        return f"card:{self.current['key']}" if "sessions" in self.current else f"sess:{self.current['id']}"
+        if "sessions" not in self.current:
+            return f"sess:{self.current['id']}"
+        return f"{'pr' if self.current.get('isReview') else 'card'}:{self.current['key']}"
 
     async def show_detail(self) -> None:
         """The issue body of the highlighted card, or an unlinked session's first prompt, beside its sessions."""
@@ -1071,7 +1140,7 @@ class BoardApp(App):
     def selected(self, event: ListView.Selected) -> None:
         if isinstance(event.item, (SessItem, SessRow, SessDetailRow)):
             self.attach(event.item.sess)
-        elif isinstance(event.item, (CardItem, CardRow)):
+        elif isinstance(event.item, (CardItem, CardRow, ReviewItem)):
             self.open_sessions(event.item.card)
 
     @on(Input.Changed, "#filter")
@@ -1105,6 +1174,8 @@ class BoardApp(App):
         if card["sessions"] or card.get("pastSessions"):
             sessions.action_first()  # with only deleted sessions the first row is their divider
             sessions.focus()
+        elif card.get("isReview"):
+            self.notify("No sessions on this PR yet.")
         else:
             self.notify("No sessions on this issue yet; press n to start one.")
 
@@ -1170,6 +1241,9 @@ class BoardApp(App):
         self.update_status()
 
     async def action_back(self) -> None:
+        if self.mode == "reviews" and not self.query_one("#sessions", ListView).has_focus:
+            await self.action_reviews()
+            return
         if self.parent_filter and not self.query_one("#sessions", ListView).has_focus:
             self.parent_filter = None
             await self.fill_columns()
@@ -1183,6 +1257,17 @@ class BoardApp(App):
             if any(self.item_key(it) == cur for it in lv.children):
                 lv.focus()
                 return
+
+    async def action_reviews(self) -> None:
+        """Swap the board for the review view, or back; the selection does not carry over between them."""
+        self.mode = "board" if self.mode == "reviews" else "reviews"
+        self.parent_filter = None
+        self.current = self.selection_list = None
+        await self.build_columns()
+        await self.fill_columns()
+        self.update_status()
+        self.refresh_bindings()
+        self.query(".col ListView").first(ListView).focus()
 
     async def action_group(self) -> None:
         # By parent issue is a list grouping: its groups come and go with the issues, and the board's columns are fixed.

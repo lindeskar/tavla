@@ -105,14 +105,14 @@ def fake_graphql(query, variables=None):
         GRAPHQL_CALLS.append("review search")
         assert variables["q"].startswith("is:pr")
 
-        def pr(repo, n, author, decision, state):
+        def pr(repo, n, author, decision, state, body=""):
             return {
-                "number": n, "title": f"Change {n}", "url": f"https://github.com/{repo}/pull/{n}", "body": "", "updatedAt": NOW, "reviewDecision": decision,
+                "number": n, "title": f"Change {n}", "url": f"https://github.com/{repo}/pull/{n}", "body": body, "updatedAt": NOW, "reviewDecision": decision,
                 "author": {"login": author}, "repository": {"nameWithOwner": repo}, "labels": {"nodes": []},
                 "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": state}}}]},
             }  # fmt: skip
 
-        nodes = [pr("acme/infra", 412, "alice", None, "SUCCESS"), {}, pr("acme/web", 88, "bob", "APPROVED", "PENDING")]
+        nodes = [pr("acme/infra", 412, "alice", None, "SUCCESS", "Adds a **retry** to the worker."), {}, pr("acme/web", 88, "bob", "APPROVED", "PENDING")]
         return {"data": {"search": {"nodes": nodes}}}
     if "closedAt" in query and "projectV2" in query:
         GRAPHQL_CALLS.append(f"closed project {variables['owner']}")
@@ -2209,3 +2209,123 @@ def test_review_state_is_saved_without_leftover_files():
     core.save_review_state({"inNeeds": ["a/b#1"], "known": {}})
     assert [p.name for p in core.CONFIG.iterdir()] == ["reviews.json"]
     assert core.load_review_state()["inNeeds"] == ["a/b#1"]
+
+
+def review_app(monkeypatch, query="review-requested:@me"):
+    from tavla import tui
+
+    monkeypatch.setattr(core, "REVIEW_QUERY", query)
+    return tui.BoardApp()
+
+
+def test_tui_R_shows_review_columns_and_back(monkeypatch):
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R")
+            await pilot.pause()
+            assert app.mode == "reviews"
+            assert app.query("#col-review-needs") and app.query("#col-review-approved") and not app.query("#col-todo")
+            assert (str(app.query_one("#count-review-needs").content), str(app.query_one("#count-review-approved").content)) == ("1", "1")
+            assert [app.item_key(it) for it in app.query_one("#col-review-approved").children] == ["pr:acme/web#88"]
+            await pilot.press("R")
+            await pilot.pause()
+            assert app.mode == "board" and app.query("#col-todo") and not app.query("#col-review-needs")
+            await pilot.press("R", "escape")  # esc also goes back to the board
+            await pilot.pause()
+            assert app.mode == "board" and app.query("#col-todo")
+
+    asyncio.run(scenario())
+
+
+def test_tui_status_line_counts_reviews_on_board(monkeypatch):
+    from tavla import tui
+
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "reviews 1 (+1 approved)" in str(app.query_one("#status").render())
+            await pilot.press("R")
+            await pilot.pause()
+            status = str(app.query_one("#status").render())
+            assert "review view" in status and "reviews 1 (+1 approved)" in status
+
+    assert tui.review_indicator({"needs": [], "approved": []}) == ""
+    assert tui.review_indicator({"needs": [], "approved": [{}]}) == "reviews 0 (+1 approved)"
+    assert tui.review_indicator({"needs": [{}], "approved": []}) == "[$warning]reviews 1 (+0 approved)[/]"
+    asyncio.run(scenario())
+
+
+def test_tui_board_only_keys_do_nothing_in_review_view(monkeypatch):
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "g", "v", "1", "h", "n")
+            await pilot.pause()
+            assert (app.mode, app.grouping, app.view, app.parent_filter) == ("reviews", "status", "board", None)
+            assert len(app.screen_stack) == 1  # n opened no session box
+            assert not app.check_action("status", ()) and not app.check_action("new", ()) and app.check_action("open", ())
+
+    asyncio.run(scenario())
+
+
+def test_tui_review_view_without_query_says_which_key(monkeypatch):
+    app = review_app(monkeypatch, query="")
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "reviews" not in str(app.query_one("#status").render())
+            await pilot.press("R")
+            await pilot.pause()
+            rows = [str(label.render()) for label in app.query(".col ListView Label")]
+            assert any("review_query" in r for r in rows)
+            assert not app.query("#col-review-needs")
+
+    asyncio.run(scenario())
+
+
+def test_tui_search_filters_review_cards(monkeypatch):
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "slash", *"bob")
+            await pilot.pause()
+            assert list(app.query_one("#col-review-needs").children) == []
+            assert [app.item_key(it) for it in app.query_one("#col-review-approved").children] == ["pr:acme/web#88"]
+
+    asyncio.run(scenario())
+
+
+def test_tui_review_card_selects_and_shows_body(monkeypatch):
+    from tavla import tui
+
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "down")
+            await pilot.pause()
+            assert app.current_key() == "pr:acme/infra#412"
+            assert "#412" in str(app.query_one("#detail-link").render())
+            assert app.query_one("#detail-body", tui.Markdown).source == "Adds a **retry** to the worker."
+            card = app.query_one(tui.ReviewItem)
+            text = " ".join(str(label.render()) for label in card.query(tui.Label))
+            assert "alice · " in text and "✓ CI" in text
+
+    asyncio.run(scenario())

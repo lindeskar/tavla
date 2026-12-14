@@ -456,12 +456,12 @@ def find_sessions(sessions: list[dict], needle: str) -> list[dict]:
 
 
 def search_text(row: dict) -> str:
-    """What a filter matches on: a card's title, repo#N, status, labels, parent issue (title and repo#N) and session names; a session's name, id and refs."""
+    """What a filter matches on: a card's title, repo#N, status, labels, parent issue (title and repo#N), session names and, on a review card, the PR's author; a session's name, id and refs."""
     if "sessions" in row:
         names = [s["name"] for s in [*row["sessions"], *row.get("pastSessions", [])]]
         parent = row.get("parent") or {}
         up = [parent["title"], parent["key"], parent["key"].split("/", 1)[1]] if parent else []
-        parts = [row["title"], row["key"], row["key"].split("/", 1)[1], row["status"], *(lb["name"] for lb in row.get("labels") or []), *up, *names]
+        parts = [row["title"], row["key"], row["key"].split("/", 1)[1], row["status"], row.get("author"), *(lb["name"] for lb in row.get("labels") or []), *up, *names]
     else:
         parts = [row["name"], row["id"], *row.get("refs", [])]
     return " ".join(p for p in parts if p).lower()
