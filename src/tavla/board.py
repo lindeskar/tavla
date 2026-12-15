@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from collections.abc import Mapping
@@ -25,7 +26,7 @@ JOBS = Path.home() / ".claude" / "jobs"
 TRANSCRIPTS = Path.home() / ".claude" / "projects"
 # Local state and config.toml.
 CONFIG = Path(os.environ.get("TAVLA_HOME", Path.home() / ".config" / "tavla"))
-# The four below are set from config.toml by load_config().
+# The ones below are set from config.toml by load_config().
 # Projects whose Status field places a card, in precedence order. Non-Done items of a
 # backlog project become cards even when no session or assignment points at them.
 PROJECTS: list[dict] = []
@@ -60,11 +61,28 @@ def detect_terminal(env: Mapping[str, str] = os.environ, platform: str = sys.pla
 TERMINAL = detect_terminal()
 # A command of your own that opens the tab, from `attach_command` in the config file; it wins over TERMINAL.
 ATTACH_COMMAND: list[str] = []
+# How long a finished session on no card stays listed under Unlinked.
+UNLINKED_DAYS: float = 10
+# GitHub search for the PRs waiting on my review (is:pr is added when missing); empty turns the review view off.
+REVIEW_QUERY = ""
+# The slash command a review session starts with, followed by the PR URL.
+REVIEW_SKILL = "/code-review"
+# A manual link to a PR under review, kept in links.json beside the issue keys.
+REVIEW_PREFIX = "review:"
 PROJECT_TTL_S = 300
 ASSIGNED_TTL_S = 300  # open issues assigned to me
 META_TTL_S = 600  # issue/PR metadata: labels, sub-issues, linked PRs, open state
+REVIEWS_TTL_S = 120  # the review search
 CLOSED_TTL_S = 900  # recently closed issues, which only a search shows
 CLOSED_DAYS = 30
+REVIEW_SEARCH_QUERY = """
+query($q: String!) {
+  search(type: ISSUE, query: $q, first: 100) { nodes { ... on PullRequest {
+    number title url body updatedAt reviewDecision author { login } repository { nameWithOwner }
+    labels(first: 20) { nodes { name color } }
+    commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } }
+}
+"""
 PROJECT_QUERY = """
 query($owner: String!, $number: Int!, $cursor: String) {
   repositoryOwner(login: $owner) { ... on ProjectV2Owner { projectV2(number: $number) {
@@ -96,6 +114,8 @@ RECENT_S = 3 * 86_400
 NEEDS = {"blocked", "needs_input", "needs-input", "waiting", "review"}
 WORKING = {"working", "running", "starting", "busy"}
 STATUS_COLUMNS = [("todo", "Todo"), ("progress", "In Progress"), ("blocked", "Blocked"), ("done", "Done")]
+# Each project's Status field (project id, field id, options), read once per run: the options hardly ever change.
+STATUS_FIELDS: dict[str, dict] = {}
 # Not-started statuses share the Todo column; a card keeps its own status for display.
 # Statuses a new session may move to In Progress.
 NOT_STARTED = ("Todo", "Backlog")
@@ -111,8 +131,8 @@ Ref = tuple[str, str, int]
 
 
 def load_config() -> None:
-    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL and ATTACH_COMMAND from CONFIG/config.toml; a missing file leaves the defaults."""
-    global PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, ATTACH_COMMAND
+    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, ATTACH_COMMAND, UNLINKED_DAYS, REVIEW_QUERY and REVIEW_SKILL from CONFIG/config.toml; a missing file leaves the defaults."""
+    global PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, ATTACH_COMMAND, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL
     path = CONFIG / "config.toml"
     try:
         cfg = tomllib.loads(path.read_text())
@@ -134,7 +154,15 @@ def load_config() -> None:
     command = cfg.get("attach_command") or []
     if not isinstance(command, list) or not all(isinstance(a, str) for a in command) or (command and not any("{script}" in a for a in command)):
         raise ValueError(f"{path}: attach_command must be a list of strings, one of them holding {{script}}")
-    PROJECTS, ISSUE_REPOS, TERMINAL, ATTACH_COMMAND = projects, repos, terminal, command
+    days = cfg.get("unlinked_days", UNLINKED_DAYS)
+    if isinstance(days, bool) or not isinstance(days, (int, float)) or days < 0:
+        raise ValueError(f"{path}: unlinked_days must be a number of days, 0 or more, got {days!r}")
+    review = {k: cfg.get(k, default) for k, default in (("review_query", REVIEW_QUERY), ("review_skill", REVIEW_SKILL))}
+    wrong = [k for k, v in review.items() if not isinstance(v, str)]
+    if wrong:
+        raise ValueError(f"{path}: {wrong[0]} must be a string, got {review[wrong[0]]!r}")
+    PROJECTS, ISSUE_REPOS, TERMINAL, ATTACH_COMMAND, UNLINKED_DAYS = projects, repos, terminal, command, days
+    REVIEW_QUERY, REVIEW_SKILL = review["review_query"], review["review_skill"]
     if cfg.get("session_dir"):
         SESSION_CWD = Path(str(cfg["session_dir"])).expanduser()
     THEME = str(cfg.get("theme") or THEME)
@@ -258,6 +286,15 @@ def save_links(links: dict[str, list[str]]) -> None:
     (CONFIG / "links.json").write_text(json.dumps(links, indent=2, sort_keys=True) + "\n")
 
 
+def split_links(keys: list[str]) -> tuple[list[str], list[str]]:
+    """A session's manual links as (issue keys, PR keys under review, prefix stripped)."""
+    return [k for k in keys if not k.startswith(REVIEW_PREFIX)], [k.removeprefix(REVIEW_PREFIX) for k in keys if k.startswith(REVIEW_PREFIX)]
+
+
+def is_review_prompt(intent: str) -> bool:
+    return intent.startswith(REVIEW_SKILL + " ")
+
+
 # --- hidden issues -------------------------------------------------------------
 
 
@@ -377,8 +414,15 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
         except FileNotFoundError, NotADirectoryError, json.JSONDecodeError:
             continue
         pr_hrefs = [c["href"] for c in st.get("children") or [] if c.get("kind") == "pr" and c.get("href")]
-        refs = parse_refs(st.get("intent") or "") + parse_refs(" ".join(pr_hrefs))
-        explicit = links.get(d.name, [])
+        intent_refs, child_refs = parse_refs(st.get("intent") or ""), parse_refs(" ".join(pr_hrefs))
+        explicit, reviews = split_links(links.get(d.name, []))
+        # A review session's prompt names the PR it reviews, not work toward that PR's issues; it can also show up as a child.
+        if is_review_prompt(st.get("intent") or ""):
+            reviews, intent_refs = sorted({*reviews, *map(key_of, intent_refs)}), []
+        if reviews:
+            intent_refs = [r for r in intent_refs if key_of(r) not in reviews]
+            child_refs = [r for r in child_refs if key_of(r) not in reviews]
+        refs = intent_refs + child_refs
         result = (st.get("output") or {}).get("result")
         raw.append(
             (
@@ -394,6 +438,7 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
                     "updatedAt": parse_time_ms(st.get("updatedAt") or st.get("createdAt")),
                     "refs": sorted({*map(key_of, refs), *explicit}),
                     "issues": list(explicit),
+                    "reviews": reviews,
                     "cwd": st.get("cwd") or "",
                     "isInteractive": False,
                 },
@@ -406,7 +451,7 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
             if a.get("kind") != "interactive" or not a.get("sessionId"):
                 continue
             sid = a["sessionId"][:8]
-            explicit = links.get(sid, [])
+            explicit, reviews = split_links(links.get(sid, []))
             state = a.get("status") or "unknown"
             raw.append(
                 (
@@ -422,6 +467,7 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
                         "updatedAt": a.get("startedAt") or 0,
                         "refs": list(explicit),
                         "issues": list(explicit),
+                        "reviews": reviews,
                         "cwd": a.get("cwd") or "",
                         "isInteractive": True,
                     },
@@ -440,10 +486,12 @@ def find_sessions(sessions: list[dict], needle: str) -> list[dict]:
 
 
 def search_text(row: dict) -> str:
-    """What a filter matches on: a card's title, repo#N, status, labels and session names; a session's name, id and refs."""
+    """What a filter matches on: a card's title, repo#N, status, labels, parent issue (title and repo#N), session names and, on a review card, the PR's author; a session's name, id and refs."""
     if "sessions" in row:
         names = [s["name"] for s in [*row["sessions"], *row.get("pastSessions", [])]]
-        parts = [row["title"], row["key"], row["key"].split("/", 1)[1], row["status"], *(lb["name"] for lb in row.get("labels") or []), *names]
+        parent = row.get("parent") or {}
+        up = [parent["title"], parent["key"], parent["key"].split("/", 1)[1]] if parent else []
+        parts = [row["title"], row["key"], row["key"].split("/", 1)[1], row["status"], row.get("author"), *(lb["name"] for lb in row.get("labels") or []), *up, *names]
     else:
         parts = [row["name"], row["id"], *row.get("refs", [])]
     return " ".join(p for p in parts if p).lower()
@@ -491,6 +539,52 @@ def load_assigned(force: bool, errors: list[str], offline: bool = False) -> list
         return cached or []
     write_cache("assigned-cache.json", items, errors)
     return items
+
+
+def review_search(query: str) -> str:
+    return query if "is:pr" in query.split() else f"is:pr {query}"
+
+
+def load_reviews(force: bool, errors: list[str], offline: bool = False) -> tuple[list[dict], bool]:
+    """The PRs matching REVIEW_QUERY, cached for REVIEWS_TTL_S, and whether GitHub answered in this call.
+    Offline, or when GitHub errs, the last answer is used whatever its age."""
+    if not REVIEW_QUERY:
+        return [], False
+    cached, fresh = read_cache("reviews-cache.json", REVIEWS_TTL_S, force, offline)
+    if fresh or offline:
+        return cached or [], False
+    try:
+        body = graphql(REVIEW_SEARCH_QUERY, {"q": review_search(REVIEW_QUERY)})
+        search = (body.get("data") or {}).get("search")
+        if search is None:
+            first = (body.get("errors") or [{}])[0].get("message") or "no answer"
+            raise RuntimeError(f"review search: {first}"[:200])
+    except RateLimited:
+        raise
+    except Exception as err:  # noqa: BLE001
+        errors.append(str(err))
+        return cached or [], False
+    nodes = search.get("nodes") or []
+    rows = []
+    for n in nodes:
+        if not n or "number" not in n:
+            continue
+        rollup = ((((n.get("commits") or {}).get("nodes") or [{}])[0].get("commit") or {}).get("statusCheckRollup")) or {}
+        rows.append(
+            {
+                "key": key_of((*n["repository"]["nameWithOwner"].split("/", 1), n["number"])),
+                "url": n.get("url") or "",
+                "title": n.get("title") or "",
+                "body": n.get("body") or "",
+                "author": (n.get("author") or {}).get("login") or "",
+                "reviewDecision": n.get("reviewDecision") or "",
+                "updatedAt": parse_time_ms(n.get("updatedAt")),
+                "labels": [{"name": label["name"], "color": label.get("color") or ""} for label in (n.get("labels") or {}).get("nodes") or []],
+                "ci": rollup.get("state") or "",
+            }
+        )
+    write_cache("reviews-cache.json", rows, errors)
+    return rows, True
 
 
 def load_closed(force: bool, errors: list[str], offline: bool = False) -> list[dict]:
@@ -541,7 +635,7 @@ def load_closed(force: bool, errors: list[str], offline: bool = False) -> list[d
 
 def load_projects(force: bool, errors: list[str], offline: bool = False) -> list[dict]:
     """Status is read from the project side: issue-side projectItems is empty for cross-org projects.
-    Offline, the cached lists are used whatever their age."""
+    Offline, the cached lists are used whatever their age, and so is the cached list of a project GitHub won't answer for."""
     cached, fresh = read_cache("projects-cache.json", PROJECT_TTL_S, force, offline)
     if fresh or offline:
         return cached or []
@@ -552,7 +646,12 @@ def load_projects(force: bool, errors: list[str], offline: bool = False) -> list
         items, cursor = [], None
         while True:
             variables = {"owner": p["owner"], "number": int(p["number"]), **({"cursor": cursor} if cursor else {})}
-            page = ((((graphql(PROJECT_QUERY, variables).get("data") or {}).get("repositoryOwner") or {}).get("projectV2") or {}).get("items")) or None
+            try:
+                page = ((((graphql(PROJECT_QUERY, variables).get("data") or {}).get("repositoryOwner") or {}).get("projectV2") or {}).get("items")) or None
+            except RateLimited:
+                raise
+            except Exception:  # noqa: BLE001 - no network, a timeout, an answer that isn't JSON
+                page = None
             if page is None:
                 errors.append(f"project {p['owner']}/{p['number']}: not readable")
                 return None
@@ -580,10 +679,13 @@ def load_projects(force: bool, errors: list[str], offline: bool = False) -> list
     # Projects in parallel, pages within one in order: the wall time is the longest project's pages.
     with ThreadPoolExecutor(len(PROJECTS)) as pool:
         lists = list(pool.map(fetch, PROJECTS))
-    items = [i for lst in lists if lst for i in lst]
     if all(lst is not None for lst in lists):
+        items = [i for lst in lists for i in lst]
         write_cache("projects-cache.json", items, errors)
-    return items
+        return items
+    # A project that can't be read (no network, a GitHub error) keeps its last cached list, in the projects' order.
+    last = cached or []
+    return [i for p, lst in zip(PROJECTS, lists) for i in (lst if lst is not None else [c for c in last if c.get("project") == f"{p['owner']}/{p['number']}"])]
 
 
 def resolve_refs(refs: list[Ref], errors: list[str], force: bool = False, offline: bool = False) -> dict[str, dict]:
@@ -597,7 +699,13 @@ def resolve_refs(refs: list[Ref], errors: list[str], force: bool = False, offlin
         cache = {}
     now = time.time()
     uniq = list({key_of(r): r for r in refs}.values())
-    stale = [] if offline else [r for r in uniq if force or now - cache.get(key_of(r), {}).get("at", 0) >= META_TTL_S]
+
+    def outdated(entry: dict) -> bool:
+        """Cached before the parent issue was fetched: asked again at once, whatever its age."""
+        info = entry.get("info") or {}
+        return any("parent" not in i for i in ([info] if info.get("kind") == "Issue" else info.get("closes") or []))
+
+    stale = [] if offline else [r for r in uniq if force or now - cache.get(key_of(r), {}).get("at", 0) >= META_TTL_S or outdated(cache[key_of(r)])]
     fetched = _fetch_refs(stale, errors)
     for r in stale:
         if key_of(r) in fetched or key_of(r) not in cache:
@@ -611,18 +719,29 @@ def resolve_refs(refs: list[Ref], errors: list[str], force: bool = False, offlin
 def _fetch_refs(uniq: list[Ref], errors: list[str]) -> dict[str, dict]:
     out: dict[str, dict] = {}
     pr_fields = "number state url repository { nameWithOwner }"
+    parent_fields = "number title url state repository { nameWithOwner } subIssuesSummary { total completed }"
     fields = (
         "number title body url state updatedAt repository { nameWithOwner }"
         " labels(first: 6) { nodes { name color } } subIssuesSummary { total completed }"
         " assignees(first: 3) { nodes { login } }"
+        f" parent {{ {parent_fields} }}"
         f" closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {{ nodes {{ {pr_fields} }} }}"
     )
 
     def to_pr(n: dict) -> dict:
         return {"key": f"{n['repository']['nameWithOwner']}#{n['number']}".lower(), "url": n["url"], "state": n["state"]}
 
-    def to_issue(n: dict) -> dict:
+    def sub_issues(n: dict) -> dict:
         sub = n.get("subIssuesSummary") or {}
+        return {"total": sub.get("total") or 0, "completed": sub.get("completed") or 0}
+
+    def to_parent(n: dict | None) -> dict | None:
+        if not n:
+            return None
+        key = f"{n['repository']['nameWithOwner']}#{n['number']}".lower()
+        return {"key": key, "title": n["title"], "url": n["url"], "isOpen": n["state"] == "OPEN", "subIssues": sub_issues(n)}
+
+    def to_issue(n: dict) -> dict:
         return {
             "kind": "Issue",
             "key": f"{n['repository']['nameWithOwner']}#{n['number']}".lower(),
@@ -632,7 +751,8 @@ def _fetch_refs(uniq: list[Ref], errors: list[str]) -> dict[str, dict]:
             "isOpen": n["state"] == "OPEN",
             "updatedAt": parse_time_ms(n.get("updatedAt")),
             "labels": [{"name": lb["name"], "color": lb["color"]} for lb in (n.get("labels") or {}).get("nodes") or []],
-            "subIssues": {"total": sub.get("total") or 0, "completed": sub.get("completed") or 0},
+            "subIssues": sub_issues(n),
+            "parent": to_parent(n.get("parent")),
             "assignees": [a["login"] for a in (n.get("assignees") or {}).get("nodes") or []],
             "prs": [to_pr(p) for p in (n.get("closedByPullRequestsReferences") or {}).get("nodes") or []],
         }
@@ -668,6 +788,95 @@ def _fetch_refs(uniq: list[Ref], errors: list[str]) -> dict[str, dict]:
     return out
 
 
+# --- review requests -----------------------------------------------------------
+
+
+def load_review_state() -> dict:
+    """reviews.json: inNeeds, the keys last seen in Needs review (None before the first answer), and
+    known, the last search row of each PR, kept so a PR that leaves the search can stay while reviewed."""
+    empty = {"inNeeds": None, "known": {}}
+    try:
+        state = json.loads((CONFIG / "reviews.json").read_text())
+    except FileNotFoundError, json.JSONDecodeError:
+        return empty
+    if not isinstance(state, dict):
+        return empty
+    in_needs, known = state.get("inNeeds"), state.get("known", {})
+    if not (in_needs is None or (isinstance(in_needs, list) and all(isinstance(k, str) for k in in_needs))):
+        return empty
+    if not (isinstance(known, dict) and all(isinstance(r, dict) and r.get("key") == k for k, r in known.items())):
+        return empty
+    return {"inNeeds": in_needs, "known": known}
+
+
+def save_review_state(state: dict) -> None:
+    """Written to a temp file and renamed over, so a reader never sees half a file (which reads as empty and reseeds inNeeds)."""
+    CONFIG.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=CONFIG, prefix=".reviews.json.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, CONFIG / "reviews.json")
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def build_reviews(rows: list[dict], sessions: list[dict], fresh: bool, errors: list[str] | None = None) -> dict:
+    """Review cards in Needs review and Approved. A PR that left the search stays, from its last known
+    row, while a session on it is live or was touched within RECENT_S, as a finished issue does.
+    A reviews.json that can't be saved is reported in errors, when given, rather than raised."""
+    state = load_review_state()
+    recent = now_ms() - RECENT_S * 1000
+    in_search = {r["key"] for r in rows}
+
+    def sessions_on(key: str) -> list[dict]:
+        return sorted((s for s in sessions if key in s.get("reviews", [])), key=lambda s: -s["updatedAt"])
+
+    kept = {k: r for k, r in state["known"].items() if k not in in_search and any(s["kind"] != "idle" or s["updatedAt"] >= recent for s in sessions_on(k))}
+    if fresh:
+        try:
+            save_review_state({**state, "known": {**kept, **{r["key"]: r for r in rows}}})
+        except OSError as err:  # review state that can't be saved must not cost the board
+            if errors is None:
+                raise
+            errors.append(f"reviews.json: {err}")
+    groups: dict[str, list[dict]] = {"needs": [], "approved": []}
+    for row in [*rows, *kept.values()]:
+        ss = sessions_on(row["key"])
+        kinds = {s["kind"] for s in ss}
+        approved = row.get("reviewDecision") == "APPROVED"
+        groups["approved" if approved else "needs"].append(
+            {
+                **row,
+                "isReview": True,
+                "inSearch": row["key"] in in_search,
+                "status": "Approved" if approved else "Needs review",
+                "sessions": ss,
+                "pastSessions": [],
+                "parent": None,
+                "prs": [],
+                "subIssues": {"total": 0, "completed": 0},
+                "isOpen": True,
+                "sessionColumn": "needs" if "needs" in kinds else "working" if "working" in kinds else "idle" if ss else "backlog",
+            }
+        )
+    for cards in groups.values():
+        cards.sort(key=lambda c: -c["updatedAt"])
+    return groups
+
+
+def take_review_alerts(needs: list[dict]) -> list[dict]:
+    """The Needs review cards from the search that were not there last time; the first answer only seeds
+    the set. A PR that leaves Needs review and comes back alerts again."""
+    state = load_review_state()
+    current = [c for c in needs if c.get("inSearch")]
+    seen = state["inNeeds"]
+    save_review_state({**state, "inNeeds": [c["key"] for c in current]})
+    return [] if seen is None else [c for c in current if c["key"] not in seen]
+
+
 # --- board -------------------------------------------------------------------
 
 
@@ -690,18 +899,26 @@ def build_board(force: bool = False) -> dict:
     return board
 
 
+def cached_board() -> dict:
+    """The board from the session files and cached GitHub data of any age, without calling GitHub:
+    what the app draws at startup, before its first refresh answers."""
+    return _build_board(False, offline=True)
+
+
 def _build_board(force: bool, offline: bool) -> dict:
     errors: list[str] = []
     links = load_links()
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(5) as pool:
         f_sessions = pool.submit(read_sessions, links, errors)
         f_assigned = pool.submit(load_assigned, force, errors, offline)
         f_projects = pool.submit(load_projects, force, errors, offline)
         f_closed = pool.submit(load_closed, force, errors, offline)
+        f_reviews = pool.submit(load_reviews, force, errors, offline)
         raw = f_sessions.result()
         assigned = f_assigned.result()
         project_items = f_projects.result()
         closed = f_closed.result()
+        review_rows, reviews_fresh = f_reviews.result()
 
     issues: dict[str, dict] = {}
 
@@ -721,16 +938,19 @@ def _build_board(force: bool, offline: bool) -> dict:
     for i in assigned:
         add_issue(f"{i['repository']['nameWithOwner']}#{i['number']}".lower(), i["title"], i["url"], True, parse_time_ms(i.get("updatedAt")), True)
     status_of: dict[str, str] = {}
-    status_item: dict[str, dict] = {}  # the project item that status came from, for start_progress
+    status_item: dict[str, dict] = {}  # the project item that status came from, for set_status
+    unset_item: dict[str, dict] = {}  # with no status on any project, the first project the issue is on
     for it in project_items:
         if it["status"] and it["key"] not in status_of:
             status_of[it["key"]] = it["status"]
             if it.get("itemId"):
                 status_item[it["key"]] = {"project": it["project"], "itemId": it["itemId"]}
+        elif not it["status"] and it.get("itemId"):
+            unset_item.setdefault(it["key"], {"project": it["project"], "itemId": it["itemId"]})
         if it["isBacklog"] and it["status"] != "Done":
             add_issue(it["key"], it["title"], it["url"], True, 0, True)
 
-    session_refs = [r for _, refs in raw for r in refs] + [r for keys in links.values() for k in keys if (r := ref_from_arg(k))]
+    session_refs = [r for _, refs in raw for r in refs] + [r for keys in links.values() for k in split_links(keys)[0] if (r := ref_from_arg(k))]
     # Issues known only from search or a project need their metadata too; one pass resolves everything.
     known_refs = [r for k in issues if (r := ref_from_arg(k))]
     infos = resolve_refs(session_refs + known_refs, errors, force, offline)
@@ -783,7 +1003,7 @@ def _build_board(force: bool, offline: bool) -> dict:
                 "isOpen": iss["isOpen"],
                 "status": status if iss["isOpen"] else "Closed",
                 "statusColumn": status_column,
-                "statusItem": status_item.get(key),
+                "statusItem": status_item.get(key) or unset_item.get(key),
                 "sessionColumn": session_column,
                 "searchOnly": search_only,
                 "updatedAt": max(iss["updatedAt"], last_touch),
@@ -792,19 +1012,30 @@ def _build_board(force: bool, offline: bool) -> dict:
                 "prs": list(prs.values()),
                 "labels": m.get("labels", []),
                 "subIssues": m.get("subIssues", {"total": 0, "completed": 0}),
+                "parent": m.get("parent"),
                 "assignees": m.get("assignees", []),
                 "body": m.get("body", ""),
             }
         )
     liveness = {"needs": 0, "working": 1}
     cards.sort(key=lambda c: (liveness.get(c["sessionColumn"], 2), -c["updatedAt"]))
-    # Unlinked means on no card: no issue found, or its issue has no card (e.g. GitHub couldn't be asked).
+    # Unlinked means on no card: no issue found, or its issue has no card (e.g. GitHub couldn't be asked). A review session is in neither.
     on_card = {c["key"] for c in cards}
+    unlinked_since = now_ms() - UNLINKED_DAYS * 86_400_000
     unlinked = sorted(
-        (s for s in sessions if not on_card.intersection(s["issues"]) and (s["kind"] != "idle" or s["updatedAt"] >= recent)),
+        (s for s in sessions if not on_card.intersection(s["issues"]) and not s["reviews"] and (s["kind"] != "idle" or s["updatedAt"] >= unlinked_since)),
         key=lambda s: -s["updatedAt"],
     )
-    return {"cards": cards, "unlinked": unlinked, "fetchedAt": now_ms(), "errors": errors, "isOffline": False}
+    return {
+        "cards": cards,
+        "unlinked": unlinked,
+        "reviews": build_reviews(review_rows, sessions, reviews_fresh, errors),
+        "reviewsFresh": reviews_fresh,
+        "reviewsConfigured": bool(REVIEW_QUERY),
+        "fetchedAt": now_ms(),
+        "errors": errors,
+        "isOffline": False,
+    }
 
 
 def columns(grouping: str) -> list[tuple[str, str]]:
@@ -821,6 +1052,42 @@ def column_cards(cards: list[dict], col_id: str, grouping: str) -> list[dict]:
     if grouping == "status":
         members.sort(key=lambda c: c["statusColumn"] == "backlog")
     return members
+
+
+NO_PARENT = ("none", "No parent")
+
+
+def parent_groups(cards: list[dict]) -> list[dict]:
+    """The cards under their parent issue, in board order: {"id", "title", "parent", "cards"} per parent.
+
+    A card that is itself the parent of another card leads that group; cards with neither come last, under No parent."""
+    by_key = {c["key"]: c for c in cards}
+    heads = {c["parent"]["key"]: c["parent"] for c in cards if c.get("parent")}
+    groups: dict[str, dict] = {}
+    loose = []
+    for c in cards:
+        gid = c["parent"]["key"] if c.get("parent") else c["key"] if c["key"] in heads else None
+        if gid is None:
+            loose.append(c)
+            continue
+        group = groups.setdefault(gid, {"id": gid, "title": heads[gid]["title"], "parent": heads[gid], "cards": []})
+        group["cards"].append(c)
+    for gid, group in groups.items():
+        if gid in by_key:
+            group["cards"].sort(key=lambda c: c["key"] != gid)
+    return [*groups.values(), {"id": NO_PARENT[0], "title": NO_PARENT[1], "parent": None, "cards": loose}]
+
+
+def groups(cards: list[dict], grouping: str) -> list[dict]:
+    """Every group of a grouping with its cards: the fixed columns by status or session, one group per parent issue by parent."""
+    if grouping == "parent":
+        return parent_groups(cards)
+    return [{"id": col_id, "title": title, "parent": None, "cards": column_cards(cards, col_id, grouping)} for col_id, title in columns(grouping)]
+
+
+def parent_note(parent: dict) -> str:
+    sub = parent.get("subIssues") or {}
+    return parent["key"] + (f" {sub['completed']}/{sub['total']} done" if sub.get("total") else "")
 
 
 def badge(card: dict) -> str:
@@ -840,9 +1107,12 @@ def ago(ms: int) -> str:
 def summary(board: dict, grouping: str) -> str:
     lines = []
     on_board = [c for c in board["cards"] if not c.get("searchOnly")]
-    for col_id, title in columns(grouping):
-        cs = column_cards(on_board, col_id, grouping)
-        lines.append(f"## {title} ({len(cs)})")
+    for group in groups(on_board, grouping):
+        cs = group["cards"]
+        if grouping == "parent" and not cs:
+            continue
+        note = f" [{parent_note(group['parent'])}]" if group["parent"] else ""
+        lines.append(f"## {group['title']} ({len(cs)}){note}")
         for c in cs:
             tag = badge(c) if grouping == "status" else c["status"]
             lines.append(f"- {c['key']} {c['title']}" + (f" [{tag}]" if tag else ""))
@@ -856,11 +1126,27 @@ def summary(board: dict, grouping: str) -> str:
 
 # --- actions -----------------------------------------------------------------
 
+# Given the tty of a tab already attached to the session, brings that tab forward instead of opening one.
 ITERM_SCRIPT = """
 on run argv
   set cmd to item 1 of argv
+  set ttyPath to item 2 of argv
   tell application "iTerm2"
     activate
+    if ttyPath is not "" then
+      repeat with w in windows
+        repeat with t in tabs of w
+          repeat with s in sessions of t
+            if tty of s is ttyPath then
+              select w
+              tell t to select
+              tell s to select
+              return "focused"
+            end if
+          end repeat
+        end repeat
+      end repeat
+    end if
     if (count of windows) = 0 then
       set s to current session of (create window with default profile)
     else
@@ -868,6 +1154,7 @@ on run argv
       set s to current session of t
     end if
     tell s to write text cmd
+    return "opened"
   end tell
 end run
 """
@@ -891,8 +1178,25 @@ end run
 """
 
 
+def attached_tty(session_id: str) -> str:
+    """The tty of a terminal running `claude attach <session_id>`, or "" when none does."""
+    try:
+        out = run(["ps", "-ax", "-o", "tty=,command="])
+    except RuntimeError:
+        return ""
+    for line in out.splitlines():
+        tty, _, command = line.strip().partition(" ")
+        argv = command.split()
+        if len(argv) == 3 and Path(argv[0]).name == "claude" and argv[1:] == ["attach", session_id] and tty.startswith("tty"):
+            return f"/dev/{tty}"
+    return ""
+
+
 def attach(session_id: str, title: str = "", dry_run: bool = False, cwd: str = "") -> str:
     """Open a new tab in TERMINAL attached to the session; detaching leaves the tab's shell open.
+
+    Returns the command the new tab runs, or "" when an iTerm2 tab already attached to the session
+    was brought forward instead: that tab is found by the tty its `claude attach` runs on.
 
     The tab closes itself once the session is deleted: `claude attach` returns when its session is
     removed, and the shell then exits because the job directory is gone.
@@ -922,12 +1226,16 @@ def attach(session_id: str, title: str = "", dry_run: bool = False, cwd: str = "
         argv = ["osascript", "-e", GHOSTTY_SCRIPT, cmd, name] if TERMINAL == "ghostty" else ["osascript", "-e", ITERM_SCRIPT, cmd]
     else:
         raise ValueError(f"tavla does not know the terminal it runs in: set terminal (one of {', '.join(TERMINALS)}) or attach_command in {CONFIG / 'config.toml'}")
-    if not dry_run:
-        try:
-            run(argv, timeout=20)
-        except FileNotFoundError as err:
-            raise RuntimeError(f"{argv[0]} is not installed or not on PATH") from err
-    return cmd
+    if dry_run:
+        return cmd
+    iterm = not template and TERMINAL == "iterm2"
+    if iterm:
+        argv.append(attached_tty(session_id))
+    try:
+        out = run(argv, timeout=20)
+    except FileNotFoundError as err:
+        raise RuntimeError(f"{argv[0]} is not installed or not on PATH") from err
+    return "" if iterm and out.strip() == "focused" else cmd
 
 
 def terminal_label() -> str:
@@ -951,6 +1259,20 @@ def new_unlinked_session(prompt: str, name: str = "") -> str:
     if not prompt.strip():
         raise ValueError("a session on no issue needs a prompt")
     return start_background(prompt.strip(), name)
+
+
+def review_prompt(url: str, custom: str = "") -> str:
+    if not custom.strip():
+        return f"{REVIEW_SKILL} {url}"
+    return custom.strip() if url in custom else f"{custom.strip()}\n\n{url}"
+
+
+def new_review_session(pr: dict, custom: str = "") -> str:
+    """A background session reviewing a PR: the review skill on its URL, or a custom prompt that gets the URL appended."""
+    # Only the skill line is shared by every review; a custom prompt lets Claude name the session after it.
+    sid = start_background(review_prompt(pr["url"], custom), "" if custom.strip() else f"review {pr['key'].split('/', 1)[-1]} {pr['title']}")
+    link_review(sid, pr["key"])
+    return sid
 
 
 def start_background(prompt: str, name: str = "") -> str:
@@ -988,22 +1310,33 @@ def create_issue(repo: str, title: str, body: str = "", assign: bool = True) -> 
     return {"key": key_of((m[1], m[2], int(m[3]))), "url": url, "title": issue["title"]}
 
 
-def start_progress(card: dict) -> bool:
-    """Move a card whose status is Todo or Backlog to In Progress, on the project its status came from.
+def status_field(project: str) -> dict:
+    """The Status field of a project (owner/number): the project's id, the field's id and its options."""
+    if project not in STATUS_FIELDS:
+        owner, number = project.split("/")
+        proj = ((graphql(STATUS_FIELD_QUERY, {"owner": owner, "number": int(number)}).get("data") or {}).get("repositoryOwner") or {}).get("projectV2") or {}
+        field = proj.get("field") or {}
+        if not proj.get("id") or not field.get("id") or not field.get("options"):
+            raise RuntimeError(f"project {project} has no Status field")
+        STATUS_FIELDS[project] = {"project": proj["id"], "field": field["id"], "options": field["options"]}
+    return STATUS_FIELDS[project]
 
-    False when there is nothing to move: another status, or no project item recorded for it. The
-    cached project list is patched, so the next refresh shows the move without refetching."""
+
+def set_status(card: dict, name: str) -> str:
+    """Set a card's status, on the project its status came from, to the option of that name (case ignored).
+
+    Returns the option's own name. The cached project list is patched, so the next refresh shows
+    the change without refetching."""
     item = card.get("statusItem")
-    if card.get("status") not in NOT_STARTED or not item:
-        return False
-    owner, number = item["project"].split("/")
-    proj = ((graphql(STATUS_FIELD_QUERY, {"owner": owner, "number": int(number)}).get("data") or {}).get("repositoryOwner") or {}).get("projectV2") or {}
-    field = proj.get("field") or {}
-    option = next((o for o in field.get("options") or [] if o["name"].lower() == "in progress"), None)
-    if not proj.get("id") or not field.get("id") or not option:
-        raise RuntimeError(f"project {item['project']} has no Status option In Progress")
-    body = graphql(SET_STATUS_MUTATION, {"project": proj["id"], "item": item["itemId"], "field": field["id"], "option": option["id"]})
+    if not item:
+        raise RuntimeError(f"{card['key']} is on none of the configured projects")
+    field = status_field(item["project"])
+    option = next((o for o in field["options"] if o["name"].lower() == name.lower()), None)
+    if not option:
+        raise RuntimeError(f"project {item['project']} has no Status option {name}")
+    body = graphql(SET_STATUS_MUTATION, {"project": field["project"], "item": item["itemId"], "field": field["field"], "option": option["id"]})
     if not ((body.get("data") or {}).get("updateProjectV2ItemFieldValue") or {}).get("projectV2Item"):
+        STATUS_FIELDS.pop(item["project"], None)  # the options may have changed since they were read
         raise RuntimeError(f"status not changed: {(body.get('errors') or [{}])[0].get('message', 'no answer')}")
     try:
         cached = json.loads((CONFIG / "projects-cache.json").read_text())
@@ -1013,6 +1346,16 @@ def start_progress(card: dict) -> bool:
         (CONFIG / "projects-cache.json").write_text(json.dumps(cached))
     except OSError, json.JSONDecodeError, KeyError, TypeError:
         pass  # no cache: the next refresh fetches the projects anyway
+    return option["name"]
+
+
+def start_progress(card: dict) -> bool:
+    """Move a card whose status is Todo or Backlog to In Progress, on the project its status came from.
+
+    False when there is nothing to move: another status, or no project item recorded for it."""
+    if card.get("status") not in NOT_STARTED or not card.get("statusItem"):
+        return False
+    set_status(card, "In Progress")
     return True
 
 
@@ -1076,6 +1419,10 @@ def link(session_id: str, issue_key: str) -> None:
     save_links(links)
 
 
+def link_review(session_id: str, pr_key: str) -> None:
+    link(session_id, REVIEW_PREFIX + pr_key)
+
+
 def unlink(session_id: str, issue_key: str | None) -> None:
     links = load_links()
     kept = [k for k in links.get(session_id, []) if issue_key and k != issue_key]
@@ -1113,7 +1460,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("json", help="print the board as JSON")
     p.add_argument("--force", action="store_true", help="bypass the project status cache")
     p = sub.add_parser("dump", help="print the board as text")
-    p.add_argument("--group", choices=["status", "session"], default="status")
+    p.add_argument("--group", choices=["status", "session", "parent"], default="status")
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("attach", help="attach to a session in a new terminal tab")
     p.add_argument("session")
@@ -1152,7 +1499,7 @@ def main(argv: list[str] | None = None) -> int:
             s = resolve_session(a.session)
             if s["isInteractive"]:
                 raise ValueError(f"{s['id']} is an interactive session running in its own terminal; only background sessions attach")
-            print(attach(s["id"], s["name"], a.dry_run, s["cwd"]))
+            print(attach(s["id"], s["name"], a.dry_run, s["cwd"]) or f"switched to the tab already attached to {s['id']}")
         elif a.cmd == "new":
             print(new_session(a.issue, " ".join(a.prompt)))
         elif a.cmd == "start":

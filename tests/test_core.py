@@ -15,6 +15,7 @@ JOBS = {
     "aaaa1111": {"name": "fix flaky deploy", "state": "blocked", "intent": "https://github.com/acme/infra/issues/7 look", "updatedAt": NOW, "cwd": "/Users/me/Code/my repo"},
     "bbbb2222": {"name": "chart bump", "state": "working", "intent": "bump it", "children": [{"kind": "pr", "href": "https://github.com/acme/charts/pull/40"}], "updatedAt": NOW},
     "cccc3333": {"name": "random question", "state": "done", "intent": "what is x", "output": {"result": "x is y"}, "updatedAt": NOW},
+    "rev1": {"name": "review infra change", "state": "idle", "intent": "/code-review https://github.com/acme/infra/pull/60", "updatedAt": NOW},
 }
 
 
@@ -41,6 +42,8 @@ CLOSED = {"acme/infra#20", "acme/infra#31", "me/todo#5", "me/todo#4"}
 GRAPHQL_CALLS: list[str] = []
 STATUS_SETS: list[dict] = []
 RESUMED: list[dict] = []
+# Another session's attached tab, and a shell that only mentions the session: neither is a tab on aaaa1111.
+PS_OUTPUT = "ttys003  claude attach cccc3333\nttys004  grep claude attach aaaa1111\n??       claude --bg aaaa1111\n"
 
 
 def fake_run(argv, timeout=60, cwd=None):
@@ -69,7 +72,24 @@ def fake_run(argv, timeout=60, cwd=None):
         return f"backgrounded · {argv[-1][:8]} (idle — send a prompt to start)\n"
     if cmd.startswith("claude --bg"):
         return "Started background session dddd4444\n"
+    if cmd.startswith("ps "):
+        return PS_OUTPUT
     raise AssertionError(f"unexpected command: {cmd}")
+
+
+def parent_node(repo, number, title, total=0, completed=0):
+    return {
+        "number": number,
+        "title": title,
+        "url": f"https://github.com/{repo}/issues/{number}",
+        "state": "OPEN",
+        "repository": {"nameWithOwner": repo},
+        "subIssuesSummary": {"total": total, "completed": completed},
+    }
+
+
+# The flaky deploy belongs to an epic that has no card; the personal todo is a sub-issue of another card.
+PARENTS = {"acme/infra#7": parent_node("acme/platform", 2, "Reliable rollouts", 4, 1), "acme/infra#11": parent_node("acme/infra", 9, "Assigned but untouched", 1, 0)}
 
 
 def fake_graphql(query, variables=None):
@@ -79,8 +99,22 @@ def fake_graphql(query, variables=None):
         STATUS_SETS.append(variables)
         return {"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": variables["item"]}}}}
     if 'field(name: "Status")' in query:
-        options = [{"id": "opt-todo", "name": "Todo"}, {"id": "opt-progress", "name": "In progress"}]
+        options = [{"id": "opt-todo", "name": "Todo"}, {"id": "opt-progress", "name": "In progress"}, {"id": "opt-blocked", "name": "Blocked"}, {"id": "opt-done", "name": "Done"}]
+        GRAPHQL_CALLS.append(f"status field {variables['owner']}")
         return {"data": {"repositoryOwner": {"projectV2": {"id": f"PVT_{variables['owner']}", "field": {"id": "PVTSSF_status", "options": options}}}}}
+    if "search(type: ISSUE" in query:
+        GRAPHQL_CALLS.append("review search")
+        assert variables["q"].startswith("is:pr")
+
+        def pr(repo, n, author, decision, state, body=""):
+            return {
+                "number": n, "title": f"Change {n}", "url": f"https://github.com/{repo}/pull/{n}", "body": body, "updatedAt": NOW, "reviewDecision": decision,
+                "author": {"login": author}, "repository": {"nameWithOwner": repo}, "labels": {"nodes": []},
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": state}}}]},
+            }  # fmt: skip
+
+        nodes = [pr("acme/infra", 412, "alice", None, "SUCCESS", "Adds a **retry** to the worker."), {}, pr("acme/web", 88, "bob", "APPROVED", "PENDING")]
+        return {"data": {"search": {"nodes": nodes}}}
     if "closedAt" in query and "projectV2" in query:
         GRAPHQL_CALLS.append(f"closed project {variables['owner']}")
         assert variables["filter"].startswith("is:closed is:issue updated:>=")
@@ -102,10 +136,22 @@ def fake_graphql(query, variables=None):
                 "labels": {"nodes": [{"name": "bug [p1]", "color": "d73a4a"}] if rich else []},
                 "subIssuesSummary": {"total": 3 if rich else 0, "completed": 1 if rich else 0},
                 "assignees": {"nodes": []},
+                "parent": PARENTS.get(f"{r}#{n}"),
                 "closedByPullRequestsReferences": {"nodes": [{"number": 50, "state": "OPEN", "url": f"https://github.com/{r}/pull/50", "repository": {"nameWithOwner": r}}] if rich else []},
             }  # fmt: skip
 
-        if repo == "charts":
+        if repo == "infra" and num == "60":
+            data[alias] = {
+                "issueOrPullRequest": {
+                    "__typename": "PullRequest",
+                    "number": 60,
+                    "state": "OPEN",
+                    "url": "https://github.com/acme/infra/pull/60",
+                    "repository": {"nameWithOwner": "acme/infra"},
+                    "closingIssuesReferences": {"nodes": [issue(5, "Reviewed change")]},
+                }
+            }
+        elif repo == "charts":
             data[alias] = {
                 "issueOrPullRequest": {
                     "__typename": "PullRequest",
@@ -138,6 +184,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "THEME", "tavla")
     monkeypatch.setattr(core, "TERMINAL", "iterm2")
     monkeypatch.setattr(core, "ATTACH_COMMAND", [])
+    monkeypatch.setattr(core, "UNLINKED_DAYS", 10)
+    monkeypatch.setattr(core, "STATUS_FIELDS", {})
+    monkeypatch.setattr(core, "REVIEW_QUERY", "")
+    monkeypatch.setattr(core, "REVIEW_SKILL", "/code-review")
     monkeypatch.setattr(core, "run", fake_run)
     monkeypatch.setattr(core, "graphql", fake_graphql)
     GRAPHQL_CALLS.clear()
@@ -204,6 +254,81 @@ def test_paused_board_links_sessions_from_cached_github_data(monkeypatch):
 
     assert strip(paused) == strip(online)
     assert [s["id"] for s in paused["unlinked"]] == [s["id"] for s in online["unlinked"]]
+
+
+def test_unreachable_github_keeps_the_cached_board(monkeypatch):
+    online = core.build_board()
+
+    def no_network(argv, timeout=60, cwd=None):
+        if argv[0] == "gh":
+            raise RuntimeError("gh search issues: error connecting to api.github.com")
+        return fake_run(argv, timeout, cwd)
+
+    def no_graphql(query, variables=None):
+        raise json.JSONDecodeError("no answer", "", 0)
+
+    monkeypatch.setattr(core, "run", no_network)
+    monkeypatch.setattr(core, "graphql", no_graphql)
+    offline = core.build_board(force=True)  # every cache is asked to refresh, and none can
+
+    def strip(b):
+        return [(c["key"], c["status"], c["statusItem"], [s["id"] for s in c["sessions"]]) for c in b["cards"]]
+
+    assert strip(offline) == strip(online)
+    assert any("not readable" in e for e in offline["errors"])
+    assert not core.backoff_until()  # a dead network is not a rate limit: the next refresh asks again
+
+
+def test_one_unreadable_project_keeps_its_cached_statuses(monkeypatch):
+    core.build_board()
+    monkeypatch.setitem(PROJECTS, "me", [item("acme/infra", 11, "Personal todo", "In progress")])
+
+    def team_down(query, variables=None):
+        return {} if "projectV2" in query and variables["owner"] == "team" else fake_graphql(query, variables)
+
+    monkeypatch.setattr(core, "graphql", team_down)
+    status = {c["key"]: c["status"] for c in core.build_board(force=True)["cards"]}
+    assert status["acme/infra#11"] == "In progress"  # the readable project is fresh
+    assert status["acme/infra#7"] == "Blocked"  # the unreadable one keeps its last answer
+
+
+def test_tui_draws_the_cached_board_before_github_answers(monkeypatch):
+    import threading
+
+    from tavla import tui
+
+    core.build_board()  # an earlier run left its caches
+    for name in ("assigned", "projects", "closed"):  # long expired, as at a morning's first start
+        cache = json.loads((core.CONFIG / f"{name}-cache.json").read_text())
+        (core.CONFIG / f"{name}-cache.json").write_text(json.dumps({**cache, "at": 0}))
+    release = threading.Event()
+
+    def slow_graphql(query, variables=None):
+        release.wait(10)
+        return fake_graphql(query, variables)
+
+    monkeypatch.setattr(core, "graphql", slow_graphql)
+    monkeypatch.setitem(PROJECTS, "team", [item("acme/infra", 7, "Deploy is flaky", "In progress")])
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(180, 40)) as pilot:
+            for _ in range(100):
+                if app.data["cards"]:
+                    break
+                await pilot.pause(0.05)
+            assert str(app.query_one("#count-blocked").render()) == "1"  # the cached status, while GitHub is still out
+            assert "refreshing" in str(app.query_one("#status").render())
+            release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert str(app.query_one("#count-blocked").render()) == "0"  # the refresh replaced it
+            assert "updated" in str(app.query_one("#status").render())
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
 
 
 def test_exhausted_graphql_budget_pauses_until_its_reset(monkeypatch):
@@ -401,11 +526,43 @@ def test_attach_opens_an_iterm_tab_in_the_session_directory(monkeypatch):
     assert osa[0] == "osascript" and 'tell application "iTerm2"' in osa[2]
     # The tail closes the tab once the session is deleted: its job directory is then gone.
     assert osa[3:] == [
-        f"printf '\\033]1;%s\\007' 'fix flaky deploy' && cd '/Users/me/Code/my repo' && CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 claude attach aaaa1111; [ -d {core.JOBS / 'aaaa1111'} ] || exit"
+        f"printf '\\033]1;%s\\007' 'fix flaky deploy' && cd '/Users/me/Code/my repo' && CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 claude attach aaaa1111; [ -d {core.JOBS / 'aaaa1111'} ] || exit",
+        "",  # no tab is attached to it yet
     ]
     # A session with no recorded directory starts where new sessions do.
     core.attach("bbbb2222", "chart bump")
     assert calls[-1][3] == f"printf '\\033]1;%s\\007' 'chart bump' && cd {core.SESSION_CWD} && CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 claude attach bbbb2222; [ -d {core.JOBS / 'bbbb2222'} ] || exit"
+
+
+def test_attach_switches_to_the_iterm_tab_already_attached_to_the_session(monkeypatch, capsys):
+    calls = []
+    ps = "ttys003  claude attach cccc3333\nttys007  /opt/homebrew/bin/claude attach aaaa1111\n"
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or ("focused\n" if argv[0] == "osascript" else ps))
+    assert core.main(["attach", "aaaa1111"]) == 0
+    assert calls[-1][0] == "osascript" and calls[-1][4] == "/dev/ttys007"
+    assert capsys.readouterr().out.strip() == "switched to the tab already attached to aaaa1111"
+    # ps failing falls back to a new tab rather than failing the attach.
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or ("opened\n" if argv[0] == "osascript" else (_ for _ in ()).throw(RuntimeError("ps: denied"))))
+    assert core.attach("aaaa1111", "fix flaky deploy").endswith("|| exit") and calls[-1][4] == ""
+
+
+def test_tui_says_when_attach_switched_to_an_existing_tab(monkeypatch):
+    from tavla import tui
+
+    monkeypatch.setattr(core, "attach", lambda sid, title="", dry_run=False, cwd="": "")
+    notes = []
+
+    async def go():
+        app = tui.BoardApp()
+        async with app.run_test(size=(160, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            app.notify = lambda msg, **kw: notes.append(msg)
+            app.attach({"id": "aaaa1111", "name": "fix flaky deploy"})
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+    asyncio.run(go())
+    assert notes == ["Attached aaaa1111 in its existing iTerm2 tab"]
 
 
 def test_tui_draws_columns_and_attaches_selected_session(monkeypatch):
@@ -796,6 +953,84 @@ def test_start_progress_moves_a_todo_card_on_its_own_project_and_the_next_refres
     card = next(c for c in core.build_board()["cards"] if c["key"] == "acme/infra#11")
     assert (card["status"], card["statusColumn"]) == ("In progress", "progress")
     assert not any(c.startswith("project") for c in GRAPHQL_CALLS)  # from the patched cache
+
+
+def test_set_status_moves_a_card_to_any_status_of_its_project_and_reads_the_options_once():
+    cards = {c["key"]: c for c in core.build_board()["cards"]}
+    GRAPHQL_CALLS.clear()
+    assert core.set_status(cards["acme/infra#7"], "done") == "Done"  # the name is matched ignoring case
+    assert core.set_status(cards["acme/infra#7"], "Todo") == "Todo"
+    assert STATUS_SETS == [{"project": "PVT_team", "item": "PVTI_7", "field": "PVTSSF_status", "option": o} for o in ("opt-done", "opt-todo")]
+    assert GRAPHQL_CALLS == ["status field team"]
+    card = next(c for c in core.build_board()["cards"] if c["key"] == "acme/infra#7")
+    assert (card["status"], card["statusColumn"]) == ("Todo", "todo")
+    with pytest.raises(RuntimeError, match="has no Status option Parked"):
+        core.set_status(card, "Parked")
+    with pytest.raises(RuntimeError, match="acme/infra#9 is on none of the configured projects"):
+        core.set_status(cards["acme/infra#9"], "Done")
+
+
+def test_an_issue_with_no_status_takes_one_on_the_first_project_it_is_on(monkeypatch):
+    monkeypatch.setitem(PROJECTS, "me", [item("acme/infra", 11, "Personal todo", None)])
+    monkeypatch.setitem(PROJECTS, "team", [item("acme/infra", 11, "Personal todo", None)])
+    card = next(c for c in core.build_board()["cards"] if c["key"] == "acme/infra#11")
+    assert (card["status"], card["statusItem"]) == ("", {"project": "me/1", "itemId": "PVTI_11"})
+    # A project that does give it a status wins over an earlier one that gives none.
+    monkeypatch.setitem(PROJECTS, "team", [item("acme/infra", 11, "Personal todo", "Blocked")])
+    card = next(c for c in core.build_board(force=True)["cards"] if c["key"] == "acme/infra#11")
+    assert (card["status"], card["statusItem"]) == ("Blocked", {"project": "team/23", "itemId": "PVTI_11"})
+
+
+def test_tui_u_lists_the_project_statuses_and_a_number_or_enter_sets_one(monkeypatch):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            async def press_u(column, key):
+                col = app.query_one(f"#col-{column}")
+                col.focus()
+                col.index = next(i for i, it in enumerate(col.children) if getattr(it, "card", {}).get("key") == key)
+                await pilot.pause()
+                await pilot.press("u")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+
+            await press_u("todo", "acme/infra#11")
+            assert isinstance(app.screen, tui.PickStatus)
+            options = app.screen.query_one("#statuses", tui.OptionList)
+            assert [str(o.prompt).split("  ")[1] for o in options.options] == ["Todo", "In progress", "Blocked", "Done"]
+            assert options.highlighted == 0 and "current" in str(options.options[0].prompt)
+            await pilot.press("3")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not isinstance(app.screen, tui.PickStatus)
+            assert STATUS_SETS == [{"project": "PVT_me", "item": "PVTI_11", "field": "PVTSSF_status", "option": "opt-blocked"}]
+            assert "acme/infra#11" in [it.card["key"] for it in app.query_one("#col-blocked").children]
+
+            await press_u("blocked", "acme/infra#11")
+            assert app.screen.query_one("#statuses", tui.OptionList).highlighted == 2
+            await pilot.press("up", "enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert STATUS_SETS[-1]["option"] == "opt-progress" and len(STATUS_SETS) == 2
+
+            await press_u("progress", "acme/infra#11")
+            await pilot.press("enter")  # the current status: nothing to set
+            await app.workers.wait_for_complete()
+            await press_u("progress", "acme/infra#11")
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            assert not isinstance(app.screen, tui.PickStatus) and len(STATUS_SETS) == 2
+
+            await press_u("todo", "acme/infra#9")  # assigned, on no project
+            assert not isinstance(app.screen, tui.PickStatus)
+            assert any("acme/infra#9 is on none of the projects" in str(n.message) for n in app._notifications)
+
+    asyncio.run(scenario())
 
 
 def test_tui_new_session_offers_in_progress_only_on_todo_cards(monkeypatch):
@@ -1496,6 +1731,95 @@ def test_config_file_sets_projects_issue_repos_session_dir_and_theme(monkeypatch
     assert core.SESSION_CWD == core.Path.home() / "somewhere" and core.THEME == "nord"
 
 
+def test_finished_unlinked_sessions_stay_listed_for_the_configured_number_of_days():
+    def age(days):
+        st = {**JOBS["cccc3333"], "updatedAt": (datetime.now(UTC) - timedelta(days=days)).isoformat()}
+        (core.JOBS / "cccc3333" / "state.json").write_text(json.dumps(st))
+        return [s["id"] for s in core.build_board()["unlinked"]]
+
+    assert age(9) == ["cccc3333"] and age(11) == []  # 10 days without a config file
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "config.toml").write_text("unlinked_days = 0.5\n")
+    core.load_config()
+    assert age(0.4) == ["cccc3333"] and age(1) == []
+    (core.CONFIG / "config.toml").write_text('unlinked_days = "soon"\n')
+    with pytest.raises(ValueError, match="unlinked_days must be a number of days"):
+        core.load_config()
+
+
+def test_load_reviews_maps_search_to_rows(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "is:open review-requested:@me -author:bot[bot]")
+    rows, fresh = core.load_reviews(False, [])
+    assert fresh is True
+    assert [r["key"] for r in rows] == ["acme/infra#412", "acme/web#88"]
+    assert {k: rows[0][k] for k in ("author", "reviewDecision", "ci")} == {"author": "alice", "reviewDecision": "", "ci": "SUCCESS"}
+    assert rows[1]["reviewDecision"] == "APPROVED"
+    assert GRAPHQL_CALLS.count("review search") == 1
+
+
+def test_load_reviews_uses_cache_within_ttl(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    core.load_reviews(False, [])
+    rows, fresh = core.load_reviews(False, [])
+    assert fresh is False and len(rows) == 2
+    assert GRAPHQL_CALLS.count("review search") == 1
+
+
+def test_load_reviews_without_query_calls_nothing(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "")
+    assert core.load_reviews(True, []) == ([], False)
+    assert "review search" not in GRAPHQL_CALLS
+
+
+def test_load_reviews_keeps_the_cache_when_github_gives_no_answer(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    core.load_reviews(False, [])
+    before = (core.CONFIG / "reviews-cache.json").read_text()
+    for body in ({}, {"errors": [{"message": "bad query"}]}):
+        monkeypatch.setattr(core, "graphql", lambda query, variables=None, body=body: body)
+        errors: list[str] = []
+        rows, fresh = core.load_reviews(True, errors)
+        assert [r["key"] for r in rows] == ["acme/infra#412", "acme/web#88"] and fresh is False and len(errors) == 1
+        assert (core.CONFIG / "reviews-cache.json").read_text() == before
+
+
+def test_load_reviews_force_bypasses_the_cache(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    core.load_reviews(False, [])
+    _, fresh = core.load_reviews(True, [])
+    assert fresh is True and GRAPHQL_CALLS.count("review search") == 2
+
+
+def test_load_reviews_lets_rate_limits_through(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+
+    def limited(query, variables=None):
+        raise core.RateLimited("graphql: API rate limit exceeded")
+
+    monkeypatch.setattr(core, "graphql", limited)
+    with pytest.raises(core.RateLimited):
+        core.load_reviews(False, [])
+
+
+def test_review_search_adds_is_pr():
+    assert core.review_search("review-requested:@me") == "is:pr review-requested:@me"
+    assert core.review_search("is:pr is:open") == "is:pr is:open"
+
+
+def test_load_config_reads_review_keys():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "config.toml").write_text('review_query = "review-requested:@me"\nreview_skill = "/my-review"\n')
+    core.load_config()
+    assert (core.REVIEW_QUERY, core.REVIEW_SKILL) == ("review-requested:@me", "/my-review")
+
+
+def test_load_config_rejects_non_string_review_query():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "config.toml").write_text("review_query = 3\n")
+    with pytest.raises(ValueError, match="review_query"):
+        core.load_config()
+
+
 def test_config_file_with_a_broken_entry_is_reported_with_its_path(capsys):
     core.CONFIG.mkdir(parents=True)
     (core.CONFIG / "config.toml").write_text('[[issue_repos]]\nrepo = "not-a-repo"\n')
@@ -1679,5 +2003,721 @@ def test_tui_enter_on_a_card_with_only_deleted_sessions_lands_on_the_first_of_th
             sessions = app.query_one("#sessions")
             assert app.focused is sessions and sessions.highlighted_child.sess["id"] == "cccc3333"
             assert sessions.children[0].region.y == sessions.region.y  # no blank line above a divider that comes first
+
+    asyncio.run(scenario())
+
+
+def test_cards_carry_their_parent_issue_and_a_filter_matches_it():
+    cards = {c["key"]: c for c in core.build_board()["cards"]}
+    flaky = cards["acme/infra#7"]
+    assert flaky["parent"] == {"key": "acme/platform#2", "title": "Reliable rollouts", "url": "https://github.com/acme/platform/issues/2", "isOpen": True, "subIssues": {"total": 4, "completed": 1}}
+    assert cards["acme/charts#3"]["parent"] is None
+    for query in ("rollouts", "platform#2", "acme/platform#2", "flaky reliable"):
+        assert core.matches(flaky, query), query
+    assert [k for k, c in cards.items() if not c["searchOnly"] and core.matches(c, "reliable rollouts")] == ["acme/infra#7"]
+
+
+def test_groups_by_parent_issue_with_a_parent_card_leading_its_own_group():
+    board = core.build_board()
+    groups = {g["id"]: g for g in core.groups([c for c in board["cards"] if not c["searchOnly"]], "parent")}
+    assert [c["key"] for c in groups["acme/platform#2"]["cards"]] == ["acme/infra#7"]
+    assert [c["key"] for c in groups["acme/infra#9"]["cards"]] == ["acme/infra#9", "acme/infra#11"]  # the parent is a card too, and leads
+    assert list(groups)[-1] == "none" and [c["key"] for c in groups["none"]["cards"]] == ["acme/charts#3"]
+    text = core.summary(board, "parent")
+    assert "## Reliable rollouts (1) [acme/platform#2 1/4 done]\n- acme/infra#7 Deploy is flaky [Blocked]" in text
+    assert "## No parent (1)\n- acme/charts#3" in text
+
+
+def test_tui_card_and_list_row_name_the_parent_issue():
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert str(app.query_one("#col-blocked CardItem .card-parent").render()) == "2 ↳ platform #2 Reliable rollouts"
+            todo = {c.card["key"]: c for c in app.query("#col-todo CardItem")}
+            assert str(todo["acme/infra#11"].query_one(".card-parent").render()) == "1 ↳ #9 Assigned but untouched"  # same repository: the number is enough
+            assert not todo["acme/charts#3"].query(".card-parent")
+            await pilot.press("v")
+            await pilot.pause()
+            rows = {r.card["key"]: r for r in app.query(tui.CardRow)}
+            assert str(rows["acme/infra#7"].query_one(".c-parent").render()) == "2 ↳ platform #2 Reliable rollouts"
+            assert str(rows["acme/charts#3"].query_one(".c-parent").render()) == ""
+
+    asyncio.run(scenario())
+
+
+def test_tui_list_view_groups_by_parent_issue_and_the_board_does_not():
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("g", "g")  # the board has two groupings
+            await pilot.pause()
+            assert app.grouping == "status"
+            await pilot.press("v", "g", "g")
+            await pilot.pause()
+            assert app.grouping == "parent" and "grouped by parent issue" in str(app.query_one("#status").render())
+            heads = [(r.group["title"], r.group["count"], str(r.query_one(".group-note").render())) for r in app.query(tui.GroupRow)]
+            assert heads == [("Reliable rollouts", 1, "2 platform #2  ☑ 1/4"), ("Assigned but untouched", 2, "1 infra #9  ☑ 0/1"), ("No parent", 1, ""), ("Unlinked", 1, "")]
+            rows = {r.card["key"]: r for r in app.query(tui.CardRow)}
+            cells = [str(lb.render()) for lb in rows["acme/infra#7"].query("Label")]
+            assert "Blocked" in cells and not any("Reliable" in c for c in cells)  # the heading names the parent, the row keeps its status
+            await pilot.press("v")  # back on the board the columns are by status again
+            await pilot.pause()
+            assert app.grouping == "status" and app.query_one("#count-blocked")
+
+    asyncio.run(scenario())
+
+
+def test_tui_number_keys_filter_on_a_parent_issue():
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            def shown():
+                return sorted(c.card["key"] for c in app.query(tui.CardItem)), len(app.query(tui.SessItem))
+
+            everything = shown()
+            assert everything[1] == 1
+            await pilot.press("1")  # acme/infra#9, the first parent in key order
+            await pilot.pause()
+            assert shown() == (["acme/infra#11", "acme/infra#9"], 0)  # the parent's own card stays, unlinked sessions go
+            status = str(app.query_one("#status").render())
+            assert "parent 1 Assigned but untouched" in status and "2 of " in status
+            await pilot.press("2")  # another parent replaces the first
+            await pilot.pause()
+            assert shown() == (["acme/infra#7"], 0)
+            await pilot.press("v")  # the list view keeps the filter
+            await pilot.pause()
+            assert [r.card["key"] for r in app.query(tui.CardRow)] == ["acme/infra#7"]
+            await pilot.press("v", "2")  # the same key again shows everything
+            await pilot.pause()
+            assert shown() == everything and "parent" not in str(app.query_one("#status").render()).split("grouped by")[1]
+            await pilot.press("1", "escape")  # so does esc
+            await pilot.pause()
+            assert shown() == everything and app.parent_filter is None
+            await pilot.press("5")
+            await pilot.pause()
+            assert shown() == everything  # no fifth parent: nothing changes
+
+    asyncio.run(scenario())
+
+
+def test_tui_parents_on_the_board_get_distinct_colours():
+    from tavla import tui
+
+    keys = [f"acme/infra#{n}" for n in range(1, 9)]
+    tui.assign_parent_colors([{"parent": {"key": k}} for k in keys] + [{"parent": None}])
+    assert len({tui.parent_color(k) for k in keys}) == 8
+    first = {k: tui.parent_color(k) for k in keys}
+    tui.assign_parent_colors([{"parent": {"key": k}} for k in reversed(keys)])
+    assert {k: tui.parent_color(k) for k in keys} == first  # the same set of parents gets the same colours
+
+
+def test_metadata_cached_without_a_parent_is_fetched_again_at_once():
+    core.build_board()
+    cache_file = core.CONFIG / "meta-cache.json"
+    cache = json.loads(cache_file.read_text())
+    del cache["acme/infra#7"]["info"]["parent"]  # as a version before parents wrote it
+    cache_file.write_text(json.dumps(cache))
+    GRAPHQL_CALLS.clear()
+    cards = {c["key"]: c for c in core.build_board()["cards"]}
+    assert GRAPHQL_CALLS.count("refs") == 1 and cards["acme/infra#7"]["parent"]["key"] == "acme/platform#2"
+    GRAPHQL_CALLS.clear()
+    core.build_board()
+    assert "refs" not in GRAPHQL_CALLS  # and then it is cached like the rest
+
+
+def test_review_session_places_no_issue_card():
+    board = core.build_board()
+    assert "acme/infra#5" not in {c["key"] for c in board["cards"]}
+    assert "rev1" not in {s["id"] for s in board["unlinked"]}
+
+
+def test_manual_review_link_is_not_an_issue_link():
+    core.link_review("aaaa1111", "acme/infra#7")
+    sess = next(s for s, _ in core.read_sessions(core.load_links(), []) if s["id"] == "aaaa1111")
+    assert sess["reviews"] == ["acme/infra#7"] and "acme/infra#7" not in sess["issues"]
+
+
+def test_work_session_keeps_card_when_same_pr_is_reviewed():
+    (core.JOBS / "rev2").mkdir()
+    (core.JOBS / "rev2" / "state.json").write_text(json.dumps({"name": "review chart bump", "state": "idle", "intent": "/code-review https://github.com/acme/charts/pull/40", "updatedAt": NOW}))
+    board = core.build_board()
+    card = next(c for c in board["cards"] if c["key"] == "acme/charts#3")
+    assert [s["id"] for s in card["sessions"]] == ["bbbb2222"]
+    assert "rev2" not in {s["id"] for s in board["unlinked"]}
+
+
+def test_review_session_whose_pr_is_also_its_child_places_no_issue_card():
+    st = {**JOBS["rev1"], "children": [{"kind": "pr", "href": "https://github.com/acme/infra/pull/60"}]}
+    (core.JOBS / "rev1" / "state.json").write_text(json.dumps(st))
+    board = core.build_board()
+    assert "acme/infra#5" not in {c["key"] for c in board["cards"]}
+    assert "rev1" not in {s["id"] for s in board["unlinked"]}
+
+
+# "review:owner/repo#N" parses as no ref by itself; a URL after the prefix would, without the split.
+@pytest.mark.parametrize("pr", ["acme/infra#60", "https://github.com/acme/infra/pull/60"])
+def test_manual_review_link_places_no_issue_card(pr, monkeypatch):
+    queries = []
+    monkeypatch.setattr(core, "graphql", lambda query, variables=None: queries.append(query) or fake_graphql(query, variables))
+    (core.JOBS / "rev1" / "state.json").write_text(json.dumps({**JOBS["rev1"], "intent": "look at this"}))
+    core.link_review("rev1", pr)
+    board = core.build_board()
+    assert not any("issueOrPullRequest(number: 60)" in q for q in queries)  # the reviewed PR is not resolved for issues
+    assert "acme/infra#5" not in {c["key"] for c in board["cards"]}
+    assert "rev1" not in {s["id"] for s in board["unlinked"]}
+
+
+def test_custom_prompt_review_places_no_issue_card():
+    (core.JOBS / "rev1" / "state.json").write_text(json.dumps({**JOBS["rev1"], "intent": "look at the migration\n\nhttps://github.com/acme/infra/pull/60"}))
+    core.link_review("rev1", "acme/infra#60")
+    board = core.build_board()
+    assert "acme/infra#5" not in {c["key"] for c in board["cards"]}
+    assert "rev1" not in {s["id"] for s in board["unlinked"]}
+
+
+def needs_card(key, in_search=True):
+    return {"key": key, "inSearch": in_search}
+
+
+def test_reviews_grouped_needs_and_approved(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    board = core.build_board()
+    reviews = board["reviews"]
+    assert [c["key"] for c in reviews["needs"]] == ["acme/infra#412"] and [c["key"] for c in reviews["approved"]] == ["acme/web#88"]
+    assert all(c["isReview"] and c["inSearch"] for c in reviews["needs"] + reviews["approved"])
+    assert (reviews["needs"][0]["status"], reviews["approved"][0]["status"]) == ("Needs review", "Approved")
+    assert board["reviewsFresh"] is True and board["reviewsConfigured"] is True
+
+
+def test_review_with_live_session_stays_after_leaving_search(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    job = core.JOBS / "rev412"
+    job.mkdir()
+    (job / "state.json").write_text(json.dumps({"name": "review infra 412", "state": "working", "intent": "/code-review https://github.com/acme/infra/pull/412", "updatedAt": NOW}))
+    first = core.build_board()["reviews"]["needs"]
+    assert [c["key"] for c in first] == ["acme/infra#412"] and [s["id"] for s in first[0]["sessions"]] == ["rev412"]
+    assert first[0]["sessionColumn"] == "working"
+
+    def without_412(query, variables=None):
+        body = fake_graphql(query, variables)
+        if "search(type: ISSUE" in query:
+            body["data"]["search"]["nodes"] = [n for n in body["data"]["search"]["nodes"] if n.get("number") != 412]
+        return body
+
+    monkeypatch.setattr(core, "graphql", without_412)
+    kept = core.build_board(force=True)["reviews"]["needs"]
+    assert [(c["key"], c["inSearch"]) for c in kept] == [("acme/infra#412", False)]
+    old = (datetime.now(UTC) - timedelta(seconds=core.RECENT_S + 60)).isoformat()
+    (job / "state.json").write_text(json.dumps({"name": "review infra 412", "state": "idle", "intent": "/code-review https://github.com/acme/infra/pull/412", "updatedAt": old}))
+    assert core.build_board(force=True)["reviews"]["needs"] == []
+
+
+def test_first_review_answer_seeds_without_alert():
+    assert core.take_review_alerts([needs_card("acme/infra#412")]) == []
+    assert core.load_review_state()["inNeeds"] == ["acme/infra#412"]
+
+
+def test_review_alerts_on_entry_and_reentry():
+    core.take_review_alerts([needs_card("a/b#1")])
+    assert [c["key"] for c in core.take_review_alerts([needs_card("a/b#1"), needs_card("a/b#2")])] == ["a/b#2"]
+    core.take_review_alerts([needs_card("a/b#2")])  # #1 left Needs review
+    assert [c["key"] for c in core.take_review_alerts([needs_card("a/b#1"), needs_card("a/b#2")])] == ["a/b#1"]
+
+
+def test_review_alerts_ignore_cards_out_of_search():
+    core.take_review_alerts([])
+    assert core.take_review_alerts([needs_card("a/b#3", in_search=False)]) == []
+
+
+def test_cached_board_reviews_are_not_fresh(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+    core.build_board()
+    board = core.cached_board()
+    assert board["reviewsFresh"] is False
+    assert [c["key"] for c in board["reviews"]["needs"]] == ["acme/infra#412"]
+
+
+def test_review_state_reads_empty_when_missing_or_unreadable():
+    assert core.load_review_state() == {"inNeeds": None, "known": {}}
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "reviews.json").write_text("{not json")
+    assert core.load_review_state() == {"inNeeds": None, "known": {}}
+
+
+def test_review_state_reads_empty_when_wrong_shape():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "reviews.json").write_text(json.dumps({"inNeeds": "a/b#1", "known": {"a/b#2": {"title": "no key"}}}))
+    assert core.load_review_state() == {"inNeeds": None, "known": {}}
+
+
+def test_board_keeps_reviews_when_review_state_cannot_be_saved(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me")
+
+    def fail(state):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(core, "save_review_state", fail)
+    board = core.build_board()
+    assert board["cards"] and [c["key"] for c in board["reviews"]["needs"]] == ["acme/infra#412"]
+    assert any(e.startswith("reviews.json:") for e in board["errors"])
+
+
+def test_review_state_is_saved_without_leftover_files():
+    core.save_review_state({"inNeeds": ["a/b#1"], "known": {}})
+    assert [p.name for p in core.CONFIG.iterdir()] == ["reviews.json"]
+    assert core.load_review_state()["inNeeds"] == ["a/b#1"]
+
+
+def review_app(monkeypatch, query="review-requested:@me"):
+    from tavla import tui
+
+    monkeypatch.setattr(core, "REVIEW_QUERY", query)
+    return tui.BoardApp()
+
+
+def test_alert_text_one_and_many():
+    from tavla import tui
+
+    one = [{"key": "acme/infra#412", "title": "Add retry"}]
+    assert tui.alert_text(one) == "Review requested: infra #412 Add retry"
+    assert tui.alert_text(one * 3) == "Review requests: 3 PRs need your review"
+    assert not tui.alert_text(one * 12)[0].isdigit()  # Ghostty reads OSC 9;12 as a ConEmu sequence and shows nothing
+
+
+def test_alert_text_strips_control_characters_and_cuts_length():
+    from tavla import tui
+
+    text = tui.alert_text([{"key": "a/b#1", "title": "x\x1b]0;pwned\x07y\n\x7f\x9bz"}])
+    assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text)
+    assert text == "Review requested: b #1 x]0;pwnedyz"
+    assert len(tui.alert_text([{"key": "a/b#1", "title": "t" * 500}])) == 200
+
+
+def test_desktop_alert_writes_osc9_only_with_a_real_driver(monkeypatch):
+    from tavla import tui
+
+    app = tui.BoardApp()
+    notes, written = [], []
+    monkeypatch.setattr(app, "notify", lambda text, **kw: notes.append(text))
+    app.desktop_alert("hi")  # no driver yet
+    assert notes == ["hi"]
+    monkeypatch.setattr(app, "_driver", type("D", (), {"is_headless": False, "write": lambda self, d: written.append(d)})())
+    app.desktop_alert("hi")
+    assert written == ["\x1b]9;hi\x07"] and notes == ["hi", "hi"]
+    monkeypatch.setattr(app, "_driver", type("D", (), {"is_headless": True, "write": lambda self, d: written.append(d)})())
+    app.desktop_alert("hi")
+    assert written == ["\x1b]9;hi\x07"]
+
+
+def alert_app(monkeypatch):
+    app = review_app(monkeypatch)
+    alerts = []
+    monkeypatch.setattr(app, "desktop_alert", alerts.append)
+    return app, alerts
+
+
+def test_tui_alerts_once_for_new_needs_review(monkeypatch):
+    app, alerts = alert_app(monkeypatch)
+    core.save_review_state({**core.load_review_state(), "inNeeds": []})
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+    asyncio.run(scenario())
+    assert len(alerts) == 1 and alerts[0].startswith("Review requested: infra #412 ")
+
+
+def test_tui_alert_title_with_markup_is_shown_literally(monkeypatch):
+    app = review_app(monkeypatch)
+    toasts = []
+    real_notify = app.notify
+    monkeypatch.setattr(app, "notify", lambda text, **kw: toasts.append((text, kw)) or real_notify(text, **kw))
+    title = "[WIP] x [/oops] y"
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            core.save_review_state({**core.load_review_state(), "inNeeds": []})
+            card = {"key": "acme/infra#7", "title": title, "inSearch": True}
+            await app.apply({**app.data, "reviewsFresh": True, "reviews": {"needs": [card], "approved": []}})
+            await pilot.pause()
+
+    asyncio.run(scenario())
+    assert [(t, kw.get("markup")) for t, kw in toasts] == [(f"Review requested: infra #7 {title}", False)]
+
+
+def test_tui_no_alert_from_cached_board(monkeypatch):
+    core.REVIEW_QUERY = "review-requested:@me"
+    core.build_board()  # fills the caches and seeds the alert set
+    cache = json.loads((core.CONFIG / "reviews-cache.json").read_text())
+    cache["items"].append({**cache["items"][0], "key": "acme/infra#999", "number": 999})
+    (core.CONFIG / "reviews-cache.json").write_text(json.dumps(cache))
+    app, alerts = alert_app(monkeypatch)
+    drawn = []
+    real_show = app.show_board
+    monkeypatch.setattr(app, "show_board", lambda data: drawn.append([c["key"] for c in data["reviews"]["needs"]]) or real_show(data))
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+    asyncio.run(scenario())
+    assert any("acme/infra#999" in keys for keys in drawn)
+    assert alerts == []
+
+
+def test_tui_unwritable_review_state_is_a_toast_not_a_crash(monkeypatch):
+    app, alerts = alert_app(monkeypatch)
+    toasts = []
+    monkeypatch.setattr(app, "notify", lambda text, **kw: toasts.append((text, kw.get("severity"))))
+
+    def refuse(needs):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(core, "take_review_alerts", refuse)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.data["fetchedAt"]  # the board still drew
+
+    asyncio.run(scenario())
+    assert alerts == [] and any(sev == "error" and "read-only" in t for t, sev in toasts)
+
+
+def test_tui_R_shows_review_columns_and_back(monkeypatch):
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R")
+            await pilot.pause()
+            assert app.mode == "reviews"
+            assert app.query("#col-review-needs") and app.query("#col-review-approved") and not app.query("#col-todo")
+            assert (str(app.query_one("#count-review-needs").content), str(app.query_one("#count-review-approved").content)) == ("1", "1")
+            assert [app.item_key(it) for it in app.query_one("#col-review-approved").children] == ["pr:acme/web#88"]
+            await pilot.press("R")
+            await pilot.pause()
+            assert app.mode == "board" and app.query("#col-todo") and not app.query("#col-review-needs")
+            await pilot.press("R", "escape")  # esc also goes back to the board
+            await pilot.pause()
+            assert app.mode == "board" and app.query("#col-todo")
+
+    asyncio.run(scenario())
+
+
+def test_tui_status_line_counts_reviews_on_board(monkeypatch):
+    from tavla import tui
+
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "reviews 1 (+1 approved)" in str(app.query_one("#status").render())
+            await pilot.press("R")
+            await pilot.pause()
+            status = str(app.query_one("#status").render())
+            assert "review view" in status and "reviews 1 (+1 approved)" in status
+
+    assert tui.review_indicator({"needs": [], "approved": []}) == ""
+    assert tui.review_indicator({"needs": [], "approved": [needs_card("a/b#1")]}) == "reviews 0 (+1 approved)"
+    assert tui.review_indicator({"needs": [needs_card("a/b#1")], "approved": []}) == "[$warning]reviews 1 (+0 approved)[/]"
+    asyncio.run(scenario())
+
+
+def test_tui_status_line_counts_only_prs_still_in_the_search():
+    from tavla import tui
+
+    kept = needs_card("a/b#1", in_search=False)
+    assert tui.review_indicator({"needs": [kept], "approved": [kept]}) == ""
+    assert tui.review_indicator({"needs": [kept, needs_card("a/b#2")], "approved": [kept]}) == "[$warning]reviews 1 (+0 approved)[/]"
+
+
+def test_tui_refresh_during_column_rebuild_is_drawn_after_it(monkeypatch):
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            data = app.data
+            # R mid-rebuild: the mode has changed and the review columns are not mounted yet when the refresh lands.
+            app.mode, app.rebuilding = "reviews", True
+            await app.apply(data)
+            app.rebuilding = False
+            await app.build_columns()
+            await app.fill_columns()
+            await pilot.pause()
+            assert [app.item_key(it) for it in app.query_one("#col-review-approved").children] == ["pr:acme/web#88"]
+
+    asyncio.run(scenario())
+
+
+def test_tui_failed_refresh_does_not_alert_again(monkeypatch):
+    app, alerts = alert_app(monkeypatch)
+    taken = []
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.data["reviewsFresh"]
+
+            def fail(force=False):
+                raise RuntimeError("gh down")
+
+            monkeypatch.setattr(core, "build_board", fail)
+            monkeypatch.setattr(core, "take_review_alerts", lambda needs: taken.append(needs) or [])
+            app.action_refresh()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.data["errors"] == ["gh down"]
+
+    asyncio.run(scenario())
+    assert taken == [] and alerts == []
+
+
+def test_tui_board_only_keys_do_nothing_in_review_view(monkeypatch):
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "g", "1", "h", "n")
+            await pilot.pause()
+            assert (app.mode, app.grouping, app.view, app.parent_filter) == ("reviews", "status", "board", None)
+            assert len(app.screen_stack) == 1  # n opened no session box
+            assert not app.check_action("status", ()) and app.check_action("open", ())
+
+    asyncio.run(scenario())
+
+
+def test_tui_review_view_without_query_says_which_key(monkeypatch):
+    app = review_app(monkeypatch, query="")
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "reviews" not in str(app.query_one("#status").render())
+            await pilot.press("R")
+            await pilot.pause()
+            rows = [str(label.render()) for label in app.query(".col ListView Label")]
+            assert any("review_query" in r for r in rows)
+            assert not app.query("#col-review-needs")
+
+    asyncio.run(scenario())
+
+
+def test_tui_search_filters_review_cards(monkeypatch):
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "slash", *"bob")
+            await pilot.pause()
+            assert list(app.query_one("#col-review-needs").children) == []
+            assert [app.item_key(it) for it in app.query_one("#col-review-approved").children] == ["pr:acme/web#88"]
+
+    asyncio.run(scenario())
+
+
+def test_tui_review_card_selects_and_shows_body(monkeypatch):
+    from tavla import tui
+
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "down")
+            await pilot.pause()
+            assert app.current_key() == "pr:acme/infra#412"
+            assert "#412" in str(app.query_one("#detail-link").render())
+            assert app.query_one("#detail-body", tui.Markdown).source == "Adds a **retry** to the worker."
+            card = app.query_one(tui.ReviewItem)
+            text = " ".join(str(label.render()) for label in card.query(tui.Label))
+            assert "alice · " in text and "✓ CI" in text
+
+    asyncio.run(scenario())
+
+
+def test_tui_v_shows_reviews_as_a_list_and_each_view_keeps_its_own_layout(monkeypatch):
+    from tavla import tui
+
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "v")
+            await pilot.pause()
+            assert (app.review_view, app.view) == ("list", "board")
+            lv = app.query_one("#col-list")
+            assert [(r.group["title"], r.group["count"]) for r in lv.query(tui.GroupRow)] == [("Needs review", 1), ("Approved", 1)]
+            assert [app.item_key(it) for it in lv.query(tui.PrRow)] == ["pr:acme/infra#412", "pr:acme/web#88"]
+            row = " ".join(str(label.render()) for label in lv.query_one(tui.PrRow).query(tui.Label))
+            assert "alice" in row and "✓ CI" in row
+            assert app.item_key(lv.highlighted_child) == "pr:acme/infra#412"  # the cursor starts past the heading
+            await pilot.press("down", "up")
+            await pilot.pause()
+            assert app.current_key() == "pr:acme/infra#412"
+            assert app.query_one("#detail-body", tui.Markdown).source == "Adds a **retry** to the worker."
+            await pilot.press("R")  # the board keeps its columns
+            await pilot.pause()
+            assert app.query("#col-todo") and not app.query("#col-list")
+            await pilot.press("R")  # and the review view comes back as a list
+            await pilot.pause()
+            assert app.query("#col-list")
+            await pilot.press("v")
+            await pilot.pause()
+            assert app.review_view == "board" and app.query("#col-review-needs") and not app.query("#col-list")
+
+    asyncio.run(scenario())
+
+
+def test_tui_v_and_R_keep_working_on_an_empty_review_list(monkeypatch):
+    monkeypatch.setattr(core, "load_reviews", lambda force, errors, offline=False: ([], True))
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "v")
+            await pilot.pause()
+            assert app.review_view == "list" and app.query("#col-list")
+            assert app.focused is app.query_one("#col-list")  # not the review column the rebuild removed
+            await pilot.press("v")
+            await pilot.pause()
+            assert app.review_view == "board" and app.query("#col-review-needs")
+            await pilot.press("v", "R")
+            await pilot.pause()
+            assert app.mode == "board" and app.query("#col-todo")
+            await pilot.press("g")  # the other rebuild of the columns
+            await pilot.pause()
+            assert app.focused is not None and app.focused.is_attached
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))
+
+
+def test_tui_review_session_box_is_centered(monkeypatch):
+    from tavla import tui
+
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "down", "n")
+            await pilot.pause()
+            assert isinstance(app.screen, tui.AskReview)
+            box = app.screen.query_one("#ask").region
+            assert abs(box.x - (200 - box.right)) <= 1 and abs(box.y - (50 - box.bottom)) <= 1
+
+    asyncio.run(scenario())
+
+
+def test_review_prompt_skill_line_and_custom():
+    url = "https://github.com/acme/infra/pull/412"
+    assert core.review_prompt(url) == f"/code-review {url}"
+    assert core.review_prompt(url, "look at the migration") == f"look at the migration\n\n{url}"
+    assert core.review_prompt(url, f"check {url} please") == f"check {url} please"
+
+
+def test_new_review_session_starts_and_links_as_review(monkeypatch):
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    pr = {"key": "acme/infra#412", "url": "https://github.com/acme/infra/pull/412", "title": "Add a retry"}
+    assert core.new_review_session(pr) == "dddd4444"
+    argv = calls[-1]
+    assert argv[:4] == ["claude", "--bg", "--name", "review infra#412 Add a retry"] and argv[4] == "/code-review https://github.com/acme/infra/pull/412"
+    assert core.load_links() == {"dddd4444": ["review:acme/infra#412"]}
+    assert core.new_review_session(pr, "look at the migration") == "dddd4444"
+    assert calls[-1] == ["claude", "--bg", "look at the migration\n\nhttps://github.com/acme/infra/pull/412"]  # Claude Code names it
+
+
+def test_tui_n_on_review_card_runs_skill_by_default(monkeypatch):
+    from tavla import tui
+
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "down")
+            await pilot.pause()
+            assert app.current_key() == "pr:acme/infra#412"
+            await pilot.press("n")
+            await pilot.pause()
+            assert isinstance(app.screen, tui.AskReview)
+            assert app.screen.query_one("#attach-now", tui.Checkbox).value is False
+            assert app.screen.query_one("#prompt").disabled
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            assert not isinstance(app.screen, tui.AskReview)
+            started = [c for c in calls if c[:2] == ["claude", "--bg"]]
+            assert [c[-1] for c in started] == ["/code-review https://github.com/acme/infra/pull/412"]
+            assert core.load_links()["dddd4444"] == ["review:acme/infra#412"]
+
+    asyncio.run(scenario())
+
+
+def test_tui_n_on_review_card_custom_prompt(monkeypatch):
+    from tavla import tui
+
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "down", "n")
+            await pilot.pause()
+            assert isinstance(app.screen, tui.AskReview)
+            app.screen.query_one("#review-custom", tui.RadioButton).value = True
+            await pilot.pause()
+            await pilot.press("enter")  # custom with no text keeps the box open
+            await pilot.pause()
+            assert isinstance(app.screen, tui.AskReview) and not any(c[:2] == ["claude", "--bg"] for c in calls)
+            app.screen.query_one("#prompt").focus()
+            await pilot.press(*"look at the migration")
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            assert [c for c in calls if c[:2] == ["claude", "--bg"]] == [["claude", "--bg", "look at the migration\n\nhttps://github.com/acme/infra/pull/412"]]
+            assert core.load_links()["dddd4444"] == ["review:acme/infra#412"]
 
     asyncio.run(scenario())
