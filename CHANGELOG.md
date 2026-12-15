@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.4.1](https://github.com/lindeskar/tavla/compare/v1.4.0...v1.4.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* v and R keep working on an empty review page, since the focus no longer stays on the column a rebuild removed ([8c92482](https://github.com/lindeskar/tavla/commit/8c924822bccf10fee090a60424d69e03173732bd))
+
+
+### Documentation
+
+* commits that touch src/ or the runtime dependency use feat or fix so they ship in a release ([670ff33](https://github.com/lindeskar/tavla/commit/670ff336bed3cacf55273ec18b26ab6e8ba8d580))
+
 ## [1.4.0](https://github.com/lindeskar/tavla/compare/v1.3.0...v1.4.0) (2026-12-15)
 
 
