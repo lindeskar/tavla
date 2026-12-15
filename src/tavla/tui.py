@@ -350,6 +350,25 @@ class CardRow(ListItem):
         )
 
 
+class PrRow(ListItem):
+    """A PR waiting on your review on one line, its cells lined up with REVIEW_LIST_HEADER."""
+
+    def __init__(self, card: dict) -> None:
+        self.card = card
+        super().__init__(
+            Horizontal(
+                Label(escape(card["title"]), classes="c-title"),
+                IssueLink(short_ref(card["key"]), url=card["url"], tooltip="Open on GitHub", classes="c-ref"),
+                Label(escape(card["author"]), classes="c-author muted"),
+                Label(core.ago(card["updatedAt"]), classes="c-age muted"),
+                Label(session_chip(card), classes="c-sessions"),
+                Label(CI_CHIP.get(card["ci"], ""), classes="c-ci"),
+                Label(labels_line(card), classes="c-labels"),
+            ),
+            classes="row",
+        )
+
+
 class SessRow(ListItem):
     """An unlinked session on one line, in the same cells as an issue row."""
 
@@ -411,7 +430,7 @@ class CardList(ListView):
             super().action_cursor_up()
 
     def _on_list_item__child_clicked(self, event: ListItem._ChildClicked) -> None:
-        if not isinstance(event.item, (CardItem, CardRow, ReviewItem)):
+        if not isinstance(event.item, (CardItem, CardRow, ReviewItem, PrRow)):
             return  # ListView's own handler runs next and selects it
         event.prevent_default()
         event.stop()
@@ -443,6 +462,8 @@ class GroupedList(CardList):
 
 LIST_HEADER = ["", "Issue", "Repo", "Status", "Sessions", "PRs", "Sub", "Parent", "Labels"]
 LIST_CELLS = ["c-icon", "c-title", "c-ref", "c-status", "c-sessions", "c-prs", "c-sub", "c-parent", "c-labels"]
+REVIEW_LIST_HEADER = ["PR", "Repo", "Author", "Updated", "Sessions", "CI", "Labels"]
+REVIEW_LIST_CELLS = ["c-title", "c-ref", "c-author", "c-age", "c-sessions", "c-ci", "c-labels"]
 SESS_HEADER = ["State", "Session", "Updated", "Id", "PRs", "Result"]
 SESS_CELLS = ["s-state", "s-name", "s-ago", "s-id", "s-prs", "s-result"]
 
@@ -725,7 +746,7 @@ class PickStatus(ModalScreen[str | None]):
 
 
 # Issue and layout keys, which do nothing in the review view.
-BOARD_ONLY = {"status", "link", "unlink", "hide", "show_hidden", "group", "view", "parent"}
+BOARD_ONLY = {"status", "link", "unlink", "hide", "show_hidden", "group", "parent"}
 BOARD_ACTIONS = BOARD_ONLY | {"search", "attach", "new", "new_unlinked", "new_issue", "open", "stop_delete", "refresh", "back", "reviews"}
 REVIEW_COLUMNS = [("review-needs", "Needs review"), ("review-approved", "Approved")]
 
@@ -803,6 +824,9 @@ class BoardApp(App):
     .c-sessions {{ width: 24; }}
     .c-prs {{ width: 16; }}
     .c-sub {{ width: 7; }}
+    .c-author {{ width: 20; }}
+    .c-age {{ width: 8; }}
+    .c-ci {{ width: 6; }}
     .c-parent {{ width: 28; }}
     .c-labels {{ width: 22; margin-right: 0; }}
     .s-state {{ width: 12; }}
@@ -820,7 +844,7 @@ class BoardApp(App):
     #detail-sessions {{ width: 1fr; height: 1fr; background: $boost; border: round $panel; }}
     #detail-sessions:focus-within {{ border: round $accent; }}
     #ask {{ width: 80; height: auto; padding: 1 2; border: round $accent; background: $surface; }}
-    Ask, AskPrompt, NewIssue, StopOrDelete, PickStatus {{ align: center middle; }}
+    Ask, AskPrompt, AskReview, NewIssue, StopOrDelete, PickStatus {{ align: center middle; }}
     #statuses {{ height: auto; max-height: 14; margin-top: 1; padding: 0; border: none; background: transparent; }}
     #statuses-loading {{ margin-top: 1; }}
     #prompt {{ height: auto; min-height: 3; max-height: 12; }}
@@ -858,6 +882,7 @@ class BoardApp(App):
         self.grouping = "status"
         self.view = "board"
         self.mode = "board"  # or "reviews", the review view shown in place of the board
+        self.review_view = "board"  # the review view's own layout: "board" (cards) or "list", kept apart from the issues' view
         self.filter = ""
         self.parent_filter: str | None = None  # the key of the parent issue picked with 1-9
         self.hidden = core.load_hidden()  # issue keys hidden from the board, kept in hidden.json
@@ -991,6 +1016,12 @@ class BoardApp(App):
             return REVIEW_COLUMNS if self.data["reviewsConfigured"] else [("reviews", "Reviews")]
         return [*core.columns(self.grouping), ("unlinked", "Unlinked")]
 
+    def listing(self) -> bool:
+        """The shown page is a grouped list: the board's or the review view's own setting, by mode."""
+        if self.mode == "reviews":
+            return self.review_view == "list" and self.data["reviewsConfigured"]
+        return self.view == "list"
+
     async def build_columns(self) -> None:
         self.rebuilding = True
         try:
@@ -1002,8 +1033,9 @@ class BoardApp(App):
         box = self.query_one("#columns", Columns)
         await box.remove_children()
         self.signatures = {k: v for k, v in self.signatures.items() if k == "sessions"}
-        if self.view == "list" and self.mode == "board":
-            head = Horizontal(*(Label(t, classes=c) for t, c in zip(LIST_HEADER, LIST_CELLS)), classes="list-head")
+        if self.listing():
+            header, cells = (REVIEW_LIST_HEADER, REVIEW_LIST_CELLS) if self.mode == "reviews" else (LIST_HEADER, LIST_CELLS)
+            head = Horizontal(*(Label(t, classes=c) for t, c in zip(header, cells)), classes="list-head")
             await box.mount(Vertical(head, GroupedList(id="col-list", classes="cards"), classes="col list"))
         else:
             await box.mount_all(
@@ -1074,14 +1106,17 @@ class BoardApp(App):
         for group in self.groups():
             col_id, title, members = group["id"], group["title"], group["cards"]
             if members:
-                rows.append({"group": col_id, "title": title, "count": len(members), "alert": self.group_alert(col_id, members), "note": group_note(group["parent"])})
-                rows.extend(m if "divider" in m else {**m, "groupTitle": title} for m in with_divider(members, self.grouping))
+                rows.append({"group": col_id, "title": title, "count": len(members), "alert": self.group_alert(col_id, members), "note": group_note(group.get("parent"))})
+                members = members if self.mode == "reviews" else with_divider(members, self.grouping)
+                rows.extend(m if "divider" in m else {**m, "groupTitle": title} for m in members)
 
         def make(r: dict) -> ListItem:
             if "group" in r:
                 return GroupRow(r)
             if "divider" in r:
                 return Divider(r)
+            if r.get("isReview"):
+                return PrRow(r)
             if "sessions" in r:
                 return CardRow(r, self.grouping, r["groupTitle"])
             return SessRow(r)
@@ -1093,7 +1128,7 @@ class BoardApp(App):
         if self.rebuilding:
             return
         keep = self.current_key()
-        if self.view == "list" and self.mode == "board":
+        if self.listing():
             await self.fill_list(keep)
             return
         for group in self.groups():
@@ -1113,7 +1148,7 @@ class BoardApp(App):
     def item_key(item: ListItem | None) -> str | None:
         if isinstance(item, (CardItem, CardRow)):
             return f"card:{item.card['key']}"
-        if isinstance(item, ReviewItem):
+        if isinstance(item, (ReviewItem, PrRow)):
             return f"pr:{item.card['key']}"
         if isinstance(item, (SessItem, SessRow, SessDetailRow)):
             return f"sess:{item.sess['id']}"
@@ -1122,7 +1157,7 @@ class BoardApp(App):
     @staticmethod
     def payload(item: ListItem | None) -> dict | None:
         """The card or unlinked session a board row stands for."""
-        if isinstance(item, (CardItem, CardRow, ReviewItem)):
+        if isinstance(item, (CardItem, CardRow, ReviewItem, PrRow)):
             return item.card
         if isinstance(item, (SessItem, SessRow)):
             return item.sess
@@ -1207,7 +1242,7 @@ class BoardApp(App):
     def selected(self, event: ListView.Selected) -> None:
         if isinstance(event.item, (SessItem, SessRow, SessDetailRow)):
             self.attach(event.item.sess)
-        elif isinstance(event.item, (CardItem, CardRow, ReviewItem)):
+        elif isinstance(event.item, (CardItem, CardRow, ReviewItem, PrRow)):
             self.open_sessions(event.item.card)
 
     @on(Input.Changed, "#filter")
@@ -1345,7 +1380,10 @@ class BoardApp(App):
         self.update_status()
 
     async def action_view(self) -> None:
-        self.view = "list" if self.view == "board" else "board"
+        if self.mode == "reviews":
+            self.review_view = "list" if self.review_view == "board" else "board"
+        else:
+            self.view = "list" if self.view == "board" else "board"
         if self.view == "board" and self.grouping == "parent":
             self.grouping = "status"
         await self.build_columns()

@@ -2444,7 +2444,7 @@ def test_tui_board_only_keys_do_nothing_in_review_view(monkeypatch):
         async with app.run_test(size=(200, 50)) as pilot:
             await app.workers.wait_for_complete()
             await pilot.pause()
-            await pilot.press("R", "g", "v", "1", "h", "n")
+            await pilot.press("R", "g", "1", "h", "n")
             await pilot.pause()
             assert (app.mode, app.grouping, app.view, app.parent_filter) == ("reviews", "status", "board", None)
             assert len(app.screen_stack) == 1  # n opened no session box
@@ -2502,6 +2502,59 @@ def test_tui_review_card_selects_and_shows_body(monkeypatch):
             card = app.query_one(tui.ReviewItem)
             text = " ".join(str(label.render()) for label in card.query(tui.Label))
             assert "alice · " in text and "✓ CI" in text
+
+    asyncio.run(scenario())
+
+
+def test_tui_v_shows_reviews_as_a_list_and_each_view_keeps_its_own_layout(monkeypatch):
+    from tavla import tui
+
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "v")
+            await pilot.pause()
+            assert (app.review_view, app.view) == ("list", "board")
+            lv = app.query_one("#col-list")
+            assert [(r.group["title"], r.group["count"]) for r in lv.query(tui.GroupRow)] == [("Needs review", 1), ("Approved", 1)]
+            assert [app.item_key(it) for it in lv.query(tui.PrRow)] == ["pr:acme/infra#412", "pr:acme/web#88"]
+            row = " ".join(str(label.render()) for label in lv.query_one(tui.PrRow).query(tui.Label))
+            assert "alice" in row and "✓ CI" in row
+            assert app.item_key(lv.highlighted_child) == "pr:acme/infra#412"  # the cursor starts past the heading
+            await pilot.press("down", "up")
+            await pilot.pause()
+            assert app.current_key() == "pr:acme/infra#412"
+            assert app.query_one("#detail-body", tui.Markdown).source == "Adds a **retry** to the worker."
+            await pilot.press("R")  # the board keeps its columns
+            await pilot.pause()
+            assert app.query("#col-todo") and not app.query("#col-list")
+            await pilot.press("R")  # and the review view comes back as a list
+            await pilot.pause()
+            assert app.query("#col-list")
+            await pilot.press("v")
+            await pilot.pause()
+            assert app.review_view == "board" and app.query("#col-review-needs") and not app.query("#col-list")
+
+    asyncio.run(scenario())
+
+
+def test_tui_review_session_box_is_centered(monkeypatch):
+    from tavla import tui
+
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "down", "n")
+            await pilot.pause()
+            assert isinstance(app.screen, tui.AskReview)
+            box = app.screen.query_one("#ask").region
+            assert abs(box.x - (200 - box.right)) <= 1 and abs(box.y - (50 - box.bottom)) <= 1
 
     asyncio.run(scenario())
 
