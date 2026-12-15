@@ -1359,6 +1359,9 @@ class BoardApp(App):
             if any(self.item_key(it) == cur for it in lv.children):
                 lv.focus()
                 return
+        # Nothing selected (an empty page): a rebuild removed the focused list, and keys sent to it never reach the app.
+        if self.focused is None or not self.focused.is_attached:
+            self.query(".col ListView").first(ListView).focus()
 
     async def action_reviews(self) -> None:
         """Swap the board for the review view, or back; the selection does not carry over between them."""

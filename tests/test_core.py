@@ -2541,6 +2541,31 @@ def test_tui_v_shows_reviews_as_a_list_and_each_view_keeps_its_own_layout(monkey
     asyncio.run(scenario())
 
 
+def test_tui_v_and_R_keep_working_on_an_empty_review_list(monkeypatch):
+    monkeypatch.setattr(core, "load_reviews", lambda force, errors, offline=False: ([], True))
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("R", "v")
+            await pilot.pause()
+            assert app.review_view == "list" and app.query("#col-list")
+            assert app.focused is app.query_one("#col-list")  # not the review column the rebuild removed
+            await pilot.press("v")
+            await pilot.pause()
+            assert app.review_view == "board" and app.query("#col-review-needs")
+            await pilot.press("v", "R")
+            await pilot.pause()
+            assert app.mode == "board" and app.query("#col-todo")
+            await pilot.press("g")  # the other rebuild of the columns
+            await pilot.pause()
+            assert app.focused is not None and app.focused.is_attached
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))
+
+
 def test_tui_review_session_box_is_centered(monkeypatch):
     from tavla import tui
 
