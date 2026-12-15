@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.4.0](https://github.com/lindeskar/tavla/compare/v1.3.0...v1.4.0) (2026-12-15)
+
+
+### Features
+
+* a desktop notification when a PR newly needs your review ([b78bb52](https://github.com/lindeskar/tavla/commit/b78bb52bd4bb1dd4ed77413fdfc1e03a1fcbe536))
+* attaching in iTerm2 to a session that a tab is already attached to switches to that tab instead of opening another ([5d5994f](https://github.com/lindeskar/tavla/commit/5d5994f0bb0bed76b9be3a0ffc69bba52f5ee151))
+* n on a review card starts a review session, running review_skill on the PR or a custom prompt ([dceef8c](https://github.com/lindeskar/tavla/commit/dceef8cf34146fa33cb2f4b8b5bac23650393e9e))
+* R swaps the board for a review view of review-requested PRs as cards, with a reviews count in the status line ([b87f5cb](https://github.com/lindeskar/tavla/commit/b87f5cb3e5d35a9000f501a1e233cf2a7f52dc41))
+* review_query and review_skill config keys, and the cached review search behind them ([ba466fc](https://github.com/lindeskar/tavla/commit/ba466fc6957402926333be55e119b279c92e87fb))
+* sessions that review a PR stay off the issue board and out of Unlinked ([c68c139](https://github.com/lindeskar/tavla/commit/c68c139a1d995fc7f786df416bf85988064623e6))
+* tavla json lists review-requested PRs grouped by review decision ([f833886](https://github.com/lindeskar/tavla/commit/f83388619cde964d03e1d79680df757c505cd345))
+* v in the review view lists the PRs one per line under Needs review and Approved, and the review session box opens centered ([2e23c85](https://github.com/lindeskar/tavla/commit/2e23c8526932f3187d4017ab37566e781bd1b178))
+
+
+### Bug Fixes
+
+* a failed review search keeps the last cached review requests and shows the error ([e0f9dc1](https://github.com/lindeskar/tavla/commit/e0f9dc18be7cca52f1822a7a060b966cf6079d6e))
+
+
+### Documentation
+
+* the GitHub budget counts the review search and its fifth cache ([0d70fd9](https://github.com/lindeskar/tavla/commit/0d70fd919b561e781627baf2ee41f3b3dd951cfb))
+
 ## [1.3.0](https://github.com/lindeskar/tavla/compare/v1.2.0...v1.3.0) (2026-11-23)
 
 
