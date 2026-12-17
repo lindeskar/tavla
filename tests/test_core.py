@@ -2485,6 +2485,43 @@ def test_tui_search_filters_review_cards(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_tui_board_and_review_view_keep_their_own_search(monkeypatch):
+    app = review_app(monkeypatch)
+
+    async def scenario():
+        async with app.run_test(size=(200, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            box = app.query_one("#filter")
+
+            def review_keys():
+                return [app.item_key(it) for col in ("needs", "approved") for it in app.query_one(f"#col-review-{col}").children]
+
+            await pilot.press("slash", *"zzz", "enter")
+            await pilot.pause()
+            app.query(".col ListView").first().focus()  # nothing matched, so enter left the focus in the box
+            await pilot.press("R")
+            await pilot.pause()
+            assert (app.mode, app.filter, box.value, box.display) == ("reviews", "", "", False)
+            assert len(review_keys()) > 1
+
+            await pilot.press("slash", *"bob", "enter", "R")
+            await pilot.pause()
+            assert (app.mode, app.filter, box.value, box.display) == ("board", "zzz", "zzz", True)
+            assert not app.query(".col CardItem")
+
+            await pilot.press("R")
+            await pilot.pause()
+            assert (app.mode, app.filter, box.value, box.display) == ("reviews", "bob", "bob", True)
+            assert review_keys() == ["pr:acme/web#88"]
+
+            await pilot.press("slash", "escape", "R")
+            await pilot.pause()
+            assert (app.mode, app.filter, box.display) == ("board", "zzz", True)  # esc cleared only the review search
+
+    asyncio.run(scenario())
+
+
 def test_tui_review_card_selects_and_shows_body(monkeypatch):
     from tavla import tui
 

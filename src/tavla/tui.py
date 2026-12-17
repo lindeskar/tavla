@@ -883,7 +883,7 @@ class BoardApp(App):
         self.view = "board"
         self.mode = "board"  # or "reviews", the review view shown in place of the board
         self.review_view = "board"  # the review view's own layout: "board" (cards) or "list", kept apart from the issues' view
-        self.filter = ""
+        self.filters = {"board": "", "reviews": ""}  # the search text of each mode, kept while the other one is shown
         self.parent_filter: str | None = None  # the key of the parent issue picked with 1-9
         self.hidden = core.load_hidden()  # issue keys hidden from the board, kept in hidden.json
         self.show_hidden = False
@@ -895,6 +895,11 @@ class BoardApp(App):
         self.rebuilding = False  # columns are being remounted: a refresh landing now is drawn by the fill that follows
         self.signatures: dict[str, str] = {}  # what each list last drew, so an unchanged one is left alone
         self.body_shown: str | None = None
+
+    @property
+    def filter(self) -> str:
+        """The search text of the shown mode."""
+        return self.filters[self.mode]
 
     def compose(self) -> ComposeResult:
         yield Static("loading…", id="status")
@@ -1247,7 +1252,7 @@ class BoardApp(App):
 
     @on(Input.Changed, "#filter")
     async def filter_changed(self, event: Input.Changed) -> None:
-        self.filter = event.value.strip()
+        self.filters[self.mode] = event.value.strip()
         await self.fill_columns()
         self.update_status()
 
@@ -1364,8 +1369,12 @@ class BoardApp(App):
             self.query(".col ListView").first(ListView).focus()
 
     async def action_reviews(self) -> None:
-        """Swap the board for the review view, or back; the selection does not carry over between them."""
+        """Swap the board for the review view, or back; each has its own search, and the selection does not carry over."""
         self.mode = "board" if self.mode == "reviews" else "reviews"
+        box = self.query_one("#filter", FilterInput)
+        with box.prevent(Input.Changed):  # the columns are filled below
+            box.value = self.filter
+        box.show(bool(self.filter))
         self.parent_filter = None
         self.current = self.selection_list = None
         await self.build_columns()
