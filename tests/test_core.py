@@ -2835,3 +2835,65 @@ def test_tui_new_session_offers_the_coordinator_when_configured(monkeypatch):
             assert started == [("https://github.com/acme/infra/issues/11", True)]
 
     asyncio.run(scenario())
+
+
+def test_coordinator_session_leads_its_card_and_carries_its_status(monkeypatch, capsys):
+    older = dict(JOBS["aaaa1111"], sessionId="coord-full-id", name="coordinator infra#7", updatedAt="2020-01-01T00:00:00Z")
+    (core.JOBS / "ffff6666").mkdir()
+    (core.JOBS / "ffff6666" / "state.json").write_text(json.dumps(older))
+    core.gate({"hook_event_name": "SessionStart", "session_id": "coord-full-id", "agent_type": "tavla:issue-coordinator"})
+    monkeypatch.setenv("CLAUDE_JOB_DIR", str(core.JOBS / "ffff6666"))
+    assert core.main(["status", "--self", "plan:", "waiting  for approval"]) == 0
+    card = next(c for c in core.build_board()["cards"] if any(s["id"] == "ffff6666" for s in c["sessions"]))
+    assert len(card["sessions"]) > 1  # the oldest session, yet first
+    first = card["sessions"][0]
+    assert (first["id"], first["role"], first["status"]) == ("ffff6666", "coordinator", "plan: waiting for approval")
+    assert all(s["role"] == "" and s["status"] == "" for s in card["sessions"][1:])
+    capsys.readouterr()
+    core.main(["dump"])
+    out = capsys.readouterr().out
+    assert "[coordinator]" in out and "      plan: waiting for approval" in out
+    assert core.main(["status", "--self"]) == 0 and core.load_statuses() == {}
+    assert core.main(["status", "nope"]) == 1
+
+
+def test_tui_coordinator_row_is_marked_and_shows_its_status():
+    from tavla import tui
+
+    plain = {"kind": "idle", "state": "done", "name": "fix it", "updatedAt": 0, "id": "aaaa1111", "result": "", "detail": "", "role": "", "status": "ignored"}
+    row = tui.SessDetailRow({**plain, "role": "coordinator", "status": "plan: waiting for approval"})
+    assert row.has_class("is-coordinator", "has-status")
+    assert tui.SessDetailRow({**plain, "role": "coordinator", "status": ""}).has_class("is-coordinator") and not tui.SessDetailRow({**plain, "role": "coordinator", "status": ""}).has_class(
+        "has-status"
+    )
+    assert not tui.SessDetailRow(plain).has_class("is-coordinator") and not tui.SessDetailRow(plain).has_class("has-status")
+    assert not tui.SessDetailRow({**plain, "role": "coordinator", "isPast": True}).has_class("is-coordinator")
+
+
+def test_tui_sessions_panel_lists_the_coordinator_first_on_two_lines():
+    from tavla import tui
+
+    (core.JOBS / "ffff6666").mkdir()
+    (core.JOBS / "ffff6666" / "state.json").write_text(json.dumps(dict(JOBS["aaaa1111"], sessionId="coord-full-id", name="coordinator infra#7", updatedAt="2020-01-01T00:00:00Z")))
+    core.gate({"hook_event_name": "SessionStart", "session_id": "coord-full-id", "agent_type": "tavla:issue-coordinator"})
+    core.set_session_status("ffff6666", "plan: waiting for approval")
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            for col in app.query(tui.CardList):
+                hit = [i for i, it in enumerate(col.children) if getattr(it, "card", {}).get("key") == "acme/infra#7"]
+                if hit and col.id != "sessions":
+                    col.focus()
+                    col.index = hit[0]
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            rows = [r for r in app.query_one("#sessions").children if isinstance(r, tui.SessDetailRow)]
+            assert rows[0].sess["id"] == "ffff6666" and rows[0].size.height == 2 and rows[1].size.height == 1
+            assert str(rows[0].query_one(".s-status", tui.Label).content) == "plan: waiting for approval"
+            assert str(rows[0].query_one(".s-name", tui.Label).content).startswith("◆ ")
+
+    asyncio.run(scenario())

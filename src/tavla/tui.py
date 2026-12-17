@@ -293,16 +293,21 @@ class SessDetailRow(ListItem):
         kind = sess["kind"]
         glyph = "◌" if sess.get("isPast") else GLYPH[kind]
         prs = "  ".join(f"[{pr_color(p['state'])}]⎇ {escape(p['key'].split('/', 1)[1])}[/]" for p in sess.get("prs") or [])
+        # A coordinator leads its card's sessions: marked, and with the status it reports on a line of its own.
+        coordinator = sess.get("role") == "coordinator" and not sess.get("isPast")
+        status = [Label(escape(sess["status"]), classes="s-status")] if coordinator and sess.get("status") else []
+        classes = ["row", *(["is-past"] if sess.get("isPast") else []), *(["is-coordinator"] if coordinator else []), *(["has-status"] if status else [])]
         super().__init__(
             Horizontal(
                 Label(f"[{SESSION_COLOR[kind]}]{glyph} {escape(sess['state'])}[/]", classes="s-state"),
-                Label(escape(sess["name"]), classes="s-name"),
+                Label(("◆ " if coordinator else "") + escape(sess["name"]), classes="s-name"),
                 Label(core.ago(sess["updatedAt"]), classes="s-ago"),
                 Label(sess["id"], classes="s-id"),
                 Label(prs, classes="s-prs"),
                 Label(escape(" ".join((sess["result"] or sess["detail"]).split())), classes="s-result"),
             ),
-            classes="row is-past" if sess.get("isPast") else "row",
+            *status,
+            classes=" ".join(classes),
         )
 
 
@@ -804,6 +809,9 @@ class BoardApp(App):
     .card.is-backlog .card-title {{ color: $text-muted; text-style: none; }}
     .row.is-backlog .c-title {{ color: $text-muted; }}
     .row.is-past .s-name {{ color: $text-muted; }}
+    .row.is-coordinator .s-name {{ color: $accent; text-style: bold; }}
+    ListView.cards > ListItem.row.has-status {{ height: 2; }}
+    .row .s-status {{ margin-left: 13; color: $text; }}
     #sessions > ListItem.divider {{ margin: 1 0 0 0; }}
     #sessions > ListItem.divider:first-child {{ margin-top: 0; }}
     .col.list {{ width: 1fr; margin: 0; }}

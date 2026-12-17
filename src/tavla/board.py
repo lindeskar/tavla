@@ -385,8 +385,48 @@ def update_history(sessions: list[dict], links: dict[str, list[str]], errors: li
 # --- sessions ----------------------------------------------------------------
 
 
+def session_roles() -> dict[str, str]:
+    """The role `tavla gate` recorded for each session started as a gated agent, by full session id."""
+    try:
+        return {f.name: f.read_text().strip() for f in (CONFIG / "roles").iterdir() if f.is_file()}
+    except FileNotFoundError, NotADirectoryError:
+        return {}
+
+
+def load_statuses() -> dict[str, dict]:
+    """What each session last reported with `tavla status --self`, by session id: {"text", "at"}."""
+    try:
+        data = json.loads((CONFIG / "status.json").read_text())
+    except FileNotFoundError, json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def set_session_status(session_id: str, text: str) -> None:
+    """Record a session's own one-line status; an empty text clears it."""
+    statuses = load_statuses()
+    text = " ".join(text.split())[:200]
+    if text:
+        statuses[session_id] = {"text": text, "at": now_ms()}
+    else:
+        statuses.pop(session_id, None)
+    CONFIG.mkdir(parents=True, exist_ok=True)
+    (CONFIG / "status.json").write_text(json.dumps(statuses, indent=2, sort_keys=True) + "\n")
+
+
+def session_extras(session_id: str, full_id: str, roles: dict[str, str], statuses: dict[str, dict]) -> dict:
+    status = statuses.get(session_id)
+    return {"role": roles.get(full_id, ""), "status": str(status.get("text") or "") if isinstance(status, dict) else ""}
+
+
+def coordinator_first(sessions: list[dict]) -> list[dict]:
+    """A card's sessions, most recently updated first, with its coordinator sessions ahead of the rest."""
+    return sorted(sessions, key=lambda s: (s.get("role") != "coordinator", -s["updatedAt"]))
+
+
 def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[dict, list[Ref]]]:
     raw: list[tuple[dict, list[Ref]]] = []
+    roles, statuses = session_roles(), load_statuses()
     for d in sorted(JOBS.iterdir()) if JOBS.is_dir() else []:
         try:
             st = json.loads((d / "state.json").read_text())
@@ -420,6 +460,7 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
                     "reviews": reviews,
                     "cwd": st.get("cwd") or "",
                     "isInteractive": False,
+                    **session_extras(d.name, st.get("sessionId") or "", roles, statuses),
                 },
                 refs,
             )
@@ -449,6 +490,7 @@ def read_sessions(links: dict[str, list[str]], errors: list[str]) -> list[tuple[
                         "reviews": reviews,
                         "cwd": a.get("cwd") or "",
                         "isInteractive": True,
+                        **session_extras(sid, a["sessionId"], roles, statuses),
                     },
                     [],
                 )
@@ -962,7 +1004,7 @@ def _build_board(force: bool, offline: bool) -> dict:
     recent = now_ms() - RECENT_S * 1000
     cards = []
     for key, iss in issues.items():
-        ss = sorted((s for s in sessions if key in s["issues"]), key=lambda s: -s["updatedAt"])
+        ss = coordinator_first([s for s in sessions if key in s["issues"]])
         kinds = {s["kind"] for s in ss}
         session_column = "needs" if "needs" in kinds else "working" if "working" in kinds else "idle" if ss else "backlog"
         status = status_of.get(key, "")
@@ -1095,7 +1137,10 @@ def summary(board: dict, grouping: str) -> str:
         for c in cs:
             tag = badge(c) if grouping == "status" else c["status"]
             lines.append(f"- {c['key']} {c['title']}" + (f" [{tag}]" if tag else ""))
-            lines += [f'  - {s["id"]} {s["state"]} "{s["name"]}" {ago(s["updatedAt"])}' for s in c["sessions"]]
+            for s in c["sessions"]:
+                lines.append(f'  - {s["id"]} {s["state"]} "{s["name"]}" {ago(s["updatedAt"])}{" [coordinator]" if s.get("role") == "coordinator" else ""}')
+                if s.get("status"):
+                    lines.append(f"      {s['status']}")
     lines.append(f"## Unlinked sessions ({len(board['unlinked'])})")
     lines += [f'- {s["id"]} {s["state"]} "{s["name"]}" {ago(s["updatedAt"])}' for s in board["unlinked"]]
     if board["errors"]:
@@ -1510,6 +1555,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("link", help="link a session to an issue")
     p.add_argument("target", nargs="*", metavar="session|issue", help="<session> <issue>, or with --self only <issue>")
     p.add_argument("--self", dest="own", action="store_true", help="the session this command runs inside")
+    p = sub.add_parser("status", help="set the one-line status a session shows on the board")
+    p.add_argument("text", nargs="*", help="the status; none clears it")
+    p.add_argument("--self", dest="own", action="store_true", help="the session this command runs inside")
     p = sub.add_parser("unlink", help="remove manual links")
     p.add_argument("session")
     p.add_argument("issue", nargs="?")
@@ -1527,6 +1575,12 @@ def main(argv: list[str] | None = None) -> int:
             print(attach(s["id"], s["name"], a.dry_run, s["cwd"]) or f"switched to the tab already attached to {s['id']}")
         elif a.cmd == "new":
             print(new_session(a.issue, " ".join(a.prompt), coordinator=a.coordinator))
+        elif a.cmd == "status":
+            if not a.own:
+                raise ValueError("expected --self [text]: a session reports its own status")
+            s = own_session()
+            set_session_status(s["id"], " ".join(a.text))
+            print(f"Status of {s['id']} {'set' if a.text else 'cleared'}.")
         elif a.cmd == "gate":
             answer = gate(json.loads(sys.stdin.read() or "{}"))
             if answer:

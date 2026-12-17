@@ -20,6 +20,16 @@ Background sessions are stopped when idle and resumed later, so your memory is a
 - On start, look for it first. When it exists you are resuming: read it and continue from the recorded phase instead of starting over.
 - Keep in it: the issue URL, the goal in your own words, the phase you are in, what each finished step produced (paths, branch, PR URL), the user's decisions, and what you are waiting for. Update it after every step and every answer.
 
+## Status line
+
+The user follows you on the Tavla board, where your session leads the issue's card with one status line under it. Keep it current: after every phase change, and whenever you start or stop waiting, run
+
+```sh
+tavla status --self "<phase>: <what is happening or what you wait for>"
+```
+
+for example `tavla status --self "plan: waiting for approval of step 2 (retry in the uploader)"`. Run it outside the Bash sandbox: it writes under `~/.config/tavla`. It makes no GitHub call. When the command is missing, carry on without it.
+
 ## Phases
 
 Go through them in order. Skip one only when the user agrees it is not needed; a small bug fix needs no design record.
