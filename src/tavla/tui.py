@@ -559,18 +559,20 @@ class Ask(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class AskPrompt(ModalScreen[tuple[str, bool, bool] | None]):
+class AskPrompt(ModalScreen[tuple[str, bool, bool, bool] | None]):
     """A session prompt: the box wraps and grows with the text, so a long prompt stays readable; enter submits.
 
     With progress_from, the issue's status, the box also offers to move the issue from it to In Progress
     (ticked by default for Todo, unticked for any other status), and with offer_attach to attach to the new session (unticked by default); the answer is
-    (prompt, move it, attach). With required, an empty prompt keeps the box open."""
+    (prompt, move it, attach, coordinator). With required, an empty prompt keeps the box open. With offer_coordinator and a
+    `coordinator_agent` in the config file, the box also offers to start the session as that agent (unticked by default)."""
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel"), Binding("enter", "submit", "Start", priority=True)]
 
-    def __init__(self, question: str, progress_from: str = "", required: bool = False, offer_attach: bool = False) -> None:
+    def __init__(self, question: str, progress_from: str = "", required: bool = False, offer_attach: bool = False, offer_coordinator: bool = False) -> None:
         super().__init__()
         self.question, self.progress_from, self.required, self.offer_attach = question, progress_from, required, offer_attach
+        self.offer_coordinator = offer_coordinator and bool(core.COORDINATOR_AGENT)
 
     def compose(self) -> ComposeResult:
         placeholder = "prompt" if self.required else "prompt (enter for the default pick-up prompt)"
@@ -579,6 +581,8 @@ class AskPrompt(ModalScreen[tuple[str, bool, bool] | None]):
             yield PromptArea(id="prompt", placeholder=placeholder, soft_wrap=True, show_line_numbers=False)
             if self.progress_from:
                 yield Checkbox(f"Move the issue from {self.progress_from} to In Progress", value=self.progress_from == "Todo", id="to-progress")
+            if self.offer_coordinator:
+                yield Checkbox(f"Coordinator: run as the {core.COORDINATOR_AGENT} agent", value=False, id="as-coordinator")
             if self.offer_attach:
                 yield Checkbox("Attach to the session (new terminal tab)", value=False, id="attach-now")
 
@@ -589,7 +593,8 @@ class AskPrompt(ModalScreen[tuple[str, bool, bool] | None]):
             return
         progress = bool(self.progress_from) and self.query_one("#to-progress", Checkbox).value
         attach = self.offer_attach and self.query_one("#attach-now", Checkbox).value
-        self.dismiss((prompt, progress, attach))
+        coordinator = self.offer_coordinator and self.query_one("#as-coordinator", Checkbox).value
+        self.dismiss((prompt, progress, attach, coordinator))
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -608,7 +613,7 @@ class AskReview(ModalScreen[tuple[str, bool] | None]):
         with Vertical(id="ask"):
             yield Label(f"{self.question}  [$text-muted]enter starts · ctrl+g editor · esc cancels[/]")
             with RadioSet(id="review-choice"):
-                yield RadioButton(f"Run {core.REVIEW_SKILL} <url>", value=True, id="review-skill")
+                yield RadioButton(f"Run the {core.REVIEW_AGENT} agent on <url>" if core.REVIEW_AGENT else f"Run {core.REVIEW_SKILL} <url>", value=True, id="review-skill")
                 yield RadioButton("Custom prompt", id="review-custom")
             yield PromptArea(id="prompt", placeholder="prompt (the PR URL is added when it is missing)", soft_wrap=True, show_line_numbers=False, disabled=True)
             yield Checkbox("Attach to the session (new terminal tab)", value=False, id="attach-now")
@@ -1440,17 +1445,17 @@ class BoardApp(App):
             self.action_new_unlinked()
             return
 
-        def go(answer: tuple[str, bool, bool] | None) -> None:
+        def go(answer: tuple[str, bool, bool, bool] | None) -> None:
             if answer is not None:
-                self.start_session(card, answer[0], attach=answer[2], progress=answer[1])
+                self.start_session(card, answer[0], attach=answer[2], progress=answer[1], coordinator=answer[3])
 
         progress_from = card["status"] if card.get("status") in core.NOT_STARTED and card.get("statusItem") else ""
-        self.push_screen(AskPrompt(f"New background session on {card['key']}", progress_from, offer_attach=True), go)
+        self.push_screen(AskPrompt(f"New background session on {card['key']}", progress_from, offer_attach=True, offer_coordinator=True), go)
 
     @work(thread=True)
-    def start_session(self, card: dict, prompt: str, attach: bool = False, progress: bool = False) -> None:
+    def start_session(self, card: dict, prompt: str, attach: bool = False, progress: bool = False, coordinator: bool = False) -> None:
         try:
-            sid = core.new_session(card["url"], prompt, card["title"])
+            sid = core.new_session(card["url"], prompt, card["title"], coordinator=coordinator)
             self.call_from_thread(self.notify, f"Started {sid} on {card['key']}")
         except Exception as err:  # noqa: BLE001
             self.call_from_thread(self.notify, f"Could not start: {err}", severity="error")
@@ -1491,7 +1496,7 @@ class BoardApp(App):
                 self.call_from_thread(self.notify, f"Could not attach: {err}", severity="error")
 
     def action_new_unlinked(self) -> None:
-        def go(answer: tuple[str, bool, bool] | None) -> None:
+        def go(answer: tuple[str, bool, bool, bool] | None) -> None:
             if answer is not None:
                 self.start_unlinked(answer[0], attach=answer[2])
 
@@ -1535,7 +1540,7 @@ class BoardApp(App):
     def issue_created(self, issue: dict) -> None:
         self.action_refresh()
 
-        def go(answer: tuple[str, bool, bool] | None) -> None:
+        def go(answer: tuple[str, bool, bool, bool] | None) -> None:
             if answer is not None:
                 self.start_session(issue, answer[0], attach=True)
 

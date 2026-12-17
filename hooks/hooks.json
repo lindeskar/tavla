@@ -1,0 +1,7 @@
+{
+  "description": "Holds review and coordinator sessions to their role: a review session writes nothing to GitHub, a coordinator session never reviews, merges or un-drafts a PR.",
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "tavla gate", "timeout": 10 }] }],
+    "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "tavla gate", "timeout": 10 }] }]
+  }
+}

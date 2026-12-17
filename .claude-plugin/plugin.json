@@ -1,6 +1,6 @@
 {
   "name": "tavla",
-  "description": "Skills for Claude Code sessions shown on a Tavla board: link the session to an issue, or remove it when done.",
+  "description": "For Claude Code sessions shown on a Tavla board: skills to link a session to an issue or remove it when done, and agents that review a PR or coordinate the work on an issue.",
   "author": { "name": "Alexander Lindeskär" },
   "repository": "https://github.com/lindeskar/tavla",
   "license": "MIT"

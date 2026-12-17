@@ -42,6 +42,12 @@ UNLINKED_DAYS: float = 10
 REVIEW_QUERY = ""
 # The slash command a review session starts with, followed by the PR URL.
 REVIEW_SKILL = "/code-review"
+# The agent a review session runs as (`claude --agent`), instead of the review skill; empty leaves the skill.
+REVIEW_AGENT = ""
+# The agent a coordinator session on an issue runs as; empty turns coordinator sessions off.
+COORDINATOR_AGENT = ""
+# The agents of this repository's plugin and the role `tavla gate` holds their sessions to.
+GATED_AGENTS = {"pr-reviewer": "review", "pr-review-lens": "review", "issue-coordinator": "coordinator", "issue-worker": "coordinator"}
 # A manual link to a PR under review, kept in links.json beside the issue keys.
 REVIEW_PREFIX = "review:"
 PROJECT_TTL_S = 300
@@ -106,8 +112,8 @@ Ref = tuple[str, str, int]
 
 
 def load_config() -> None:
-    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY and REVIEW_SKILL from CONFIG/config.toml; a missing file leaves the defaults."""
-    global PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL
+    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT and COORDINATOR_AGENT from CONFIG/config.toml; a missing file leaves the defaults."""
+    global PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT
     path = CONFIG / "config.toml"
     try:
         cfg = tomllib.loads(path.read_text())
@@ -129,12 +135,13 @@ def load_config() -> None:
     days = cfg.get("unlinked_days", UNLINKED_DAYS)
     if isinstance(days, bool) or not isinstance(days, (int, float)) or days < 0:
         raise ValueError(f"{path}: unlinked_days must be a number of days, 0 or more, got {days!r}")
-    review = {k: cfg.get(k, default) for k, default in (("review_query", REVIEW_QUERY), ("review_skill", REVIEW_SKILL))}
+    review = {k: cfg.get(k, default) for k, default in (("review_query", REVIEW_QUERY), ("review_skill", REVIEW_SKILL), ("review_agent", REVIEW_AGENT), ("coordinator_agent", COORDINATOR_AGENT))}
     wrong = [k for k, v in review.items() if not isinstance(v, str)]
     if wrong:
         raise ValueError(f"{path}: {wrong[0]} must be a string, got {review[wrong[0]]!r}")
     PROJECTS, ISSUE_REPOS, TERMINAL, UNLINKED_DAYS = projects, repos, terminal, days
     REVIEW_QUERY, REVIEW_SKILL = review["review_query"], review["review_skill"]
+    REVIEW_AGENT, COORDINATOR_AGENT = review["review_agent"].strip(), review["coordinator_agent"].strip()
     if cfg.get("session_dir"):
         SESSION_CWD = Path(str(cfg["session_dir"])).expanduser()
     THEME = str(cfg.get("theme") or THEME)
@@ -1188,11 +1195,18 @@ def attach(session_id: str, title: str = "", dry_run: bool = False, cwd: str = "
     return "" if run(["osascript", "-e", ITERM_SCRIPT, cmd, attached_tty(session_id)], timeout=20).strip() == "focused" else cmd
 
 
-def new_session(target: str, prompt: str = "", title: str = "") -> str:
+def new_session(target: str, prompt: str = "", title: str = "", coordinator: bool = False) -> str:
+    """A background session on an issue; as coordinator it runs as `coordinator_agent`, which takes the issue from research to a reviewed implementation."""
     ref = ref_from_arg(target)
     if not ref:
         raise ValueError("expected an issue URL or owner/repo#N")
+    if coordinator and not COORDINATOR_AGENT:
+        raise ValueError("a coordinator session needs coordinator_agent in config.toml")
     url = target if target.startswith("https://") else f"https://github.com/{ref[0]}/{ref[1]}/issues/{ref[2]}"
+    if coordinator:
+        sid = start_background(f"{url}\n\n{prompt}".strip(), f"coordinator {ref[1]}#{ref[2]} {title}", COORDINATOR_AGENT)
+        link(sid, key_of(ref))
+        return sid
     ask = prompt or "Pick up this issue: read it and its comments, then tell me where it stands and the next step."
     # Only the default prompt is shared by every session on an issue; a custom one lets Claude name the session after it.
     sid = start_background(f"{url}\n\n{ask}", "" if prompt else f"{ref[1]}#{ref[2]} {title}")
@@ -1214,15 +1228,19 @@ def review_prompt(url: str, custom: str = "") -> str:
 
 
 def new_review_session(pr: dict, custom: str = "") -> str:
-    """A background session reviewing a PR: the review skill on its URL, or a custom prompt that gets the URL appended."""
-    # Only the skill line is shared by every review; a custom prompt lets Claude name the session after it.
-    sid = start_background(review_prompt(pr["url"], custom), "" if custom.strip() else f"review {pr['key'].split('/', 1)[-1]} {pr['title']}")
+    """A background session reviewing a PR: the review agent or the review skill on its URL, or a custom prompt that gets the URL appended."""
+    name = f"review {pr['key'].split('/', 1)[-1]} {pr['title']}"
+    if REVIEW_AGENT and not custom.strip():
+        sid = start_background(pr["url"], name, REVIEW_AGENT)
+    else:
+        # Only the skill line is shared by every review; a custom prompt lets Claude name the session after it.
+        sid = start_background(review_prompt(pr["url"], custom), "" if custom.strip() else name)
     link_review(sid, pr["key"])
     return sid
 
 
-def start_background(prompt: str, name: str = "") -> str:
-    argv = ["claude", "--bg", *(["--name", name.strip()[:60]] if name.strip() else []), prompt]
+def start_background(prompt: str, name: str = "", agent: str = "") -> str:
+    argv = ["claude", "--bg", *(["--agent", agent] if agent else []), *(["--name", name.strip()[:60]] if name.strip() else []), prompt]
     out = run(argv, cwd=SESSION_CWD)
     m = re.search(r"\b[0-9a-f]{8}\b", out)
     if not m:
@@ -1387,6 +1405,65 @@ def resolve_session(needle: str) -> dict:
     return matches[0]
 
 
+# --- gate: what a review or coordinator session may not run ----------------------
+
+GH_WRITE = r"\bgh\s+(?:pr|issue)\s+(?:review|merge|comment|ready|close|reopen|edit|create|delete|lock|unlock|transfer|pin|unpin|develop|update-branch|revert)\b"
+GATE_DENY = {
+    # A review ends as a recommendation in the session: nothing is written to GitHub or pushed.
+    "review": [
+        (GH_WRITE, "a review session writes nothing to GitHub"),
+        (r"\bgit(?:\s+-[cC]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+push\b", "a review session pushes nothing"),
+        (r"\bgh\s+api\b(?=.*\bmutation\b)", "a review session writes nothing to GitHub"),
+        (r"\bgh\s+api\b(?!\s+graphql\b)(?=.*\s(?:-X|--method)[\s=]*(?!GET\b)\w)", "a review session writes nothing to GitHub"),
+        (r"\bgh\s+api\b(?!\s+graphql\b)(?!.*\s(?:-X|--method)[\s=]*GET\b)(?=.*\s(?:-f|-F|--field|--raw-field|--input)\b)", "a review session writes nothing to GitHub"),
+    ],
+    # A coordinator's implementers push and open draft PRs; approving, merging and un-drafting stay with the user.
+    "coordinator": [
+        (r"\bgh\s+pr\s+(?:review|merge|ready)\b", "reviewing, merging and marking a PR ready are the user's"),
+        (
+            r"\bgh\s+api\b.*(?:pulls/\d+/(?:merge|reviews)\b|\b(?:mergePullRequest|markPullRequestReadyForReview|addPullRequestReview|submitPullRequestReview)\b)",
+            "reviewing, merging and marking a PR ready are the user's",
+        ),
+    ],
+}
+
+
+def gate_role(agent_type: str) -> str:
+    """The role of an agent, by its name with the plugin scope dropped; config.toml's review_agent and coordinator_agent count beside the plugin's own."""
+    name = agent_type.rsplit(":", 1)[-1]
+    named = {REVIEW_AGENT.rsplit(":", 1)[-1]: "review", COORDINATOR_AGENT.rsplit(":", 1)[-1]: "coordinator"}
+    return GATED_AGENTS.get(name) or named.get(name, "") if name else ""
+
+
+def gate(event: dict) -> dict | None:
+    """Answer a Claude Code hook: record the role of a session started as a gated agent, and deny the commands its role rules out.
+
+    Subagents report their own agent type, not the session's, so the session's role is kept by session id in
+    CONFIG/roles and applies to every agent in it; a subagent with a role of its own is held to both."""
+    sid = re.sub(r"[^\w-]", "", str(event.get("session_id") or ""))
+    own = gate_role(str(event.get("agent_type") or ""))
+    marker = CONFIG / "roles" / sid if sid else None
+    session_role = ""
+    if marker:
+        try:
+            session_role = marker.read_text().strip()
+        except FileNotFoundError:
+            if own and not event.get("agent_id"):
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(own + "\n")
+                session_role = own
+    if event.get("hook_event_name") != "PreToolUse" or event.get("tool_name") != "Bash":
+        return None
+    command = str((event.get("tool_input") or {}).get("command") or "")
+    for role in dict.fromkeys(r for r in (own, session_role) if r in GATE_DENY):
+        for pattern, why in GATE_DENY[role]:
+            if re.search(pattern, command, re.DOTALL):
+                return {
+                    "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": f"tavla gate: {why}. Give the user the command to run instead."}
+                }
+    return None
+
+
 def own_session() -> dict:
     """The session this process runs inside, from the environment Claude Code gives its tools."""
     job, sid = os.environ.get("CLAUDE_JOB_DIR", ""), os.environ.get("CLAUDE_CODE_SESSION_ID", "")
@@ -1414,6 +1491,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("new", help="start a background session on an issue")
     p.add_argument("issue")
     p.add_argument("prompt", nargs="*")
+    p.add_argument("--coordinator", action="store_true", help="run it as coordinator_agent from config.toml")
+    sub.add_parser("gate", help="Claude Code hook: hold review and coordinator sessions to their role (reads the hook input on stdin)")
     p = sub.add_parser("start", help="start a background session on no issue")
     p.add_argument("prompt", nargs="+")
     p.add_argument("--name", default="")
@@ -1447,7 +1526,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"{s['id']} is an interactive session running in its own terminal; only background sessions attach")
             print(attach(s["id"], s["name"], a.dry_run, s["cwd"]) or f"switched to the tab already attached to {s['id']}")
         elif a.cmd == "new":
-            print(new_session(a.issue, " ".join(a.prompt)))
+            print(new_session(a.issue, " ".join(a.prompt), coordinator=a.coordinator))
+        elif a.cmd == "gate":
+            answer = gate(json.loads(sys.stdin.read() or "{}"))
+            if answer:
+                print(json.dumps(answer))
         elif a.cmd == "start":
             print(new_unlinked_session(" ".join(a.prompt), a.name))
         elif a.cmd == "create":

@@ -8,6 +8,7 @@
 - `src/tavla/tui.py`: the Textual app (`BoardApp`), its widgets, modals and key bindings. GitHub and `claude` calls go through `board`; the TUI only runs `$EDITOR` and `open` itself.
 - `src/tavla/__main__.py`: entry point. No args opens the TUI, any args go to `board.main`.
 - `tests/test_core.py`: core and TUI tests in one file.
+- `skills/`, `agents/`, `hooks/`: the Claude Code plugin (`.claude-plugin/`). The agents are prompts for sessions Tavla starts with `claude --agent`; `hooks/hooks.json` runs `tavla gate`, and `board.GATED_AGENTS` maps each agent name to the role the gate holds it to, so a new or renamed agent changes both.
 
 ## Commands
 
@@ -26,6 +27,7 @@
 - A warm refresh costs only the `claude agents --json` call, plus the review search every other refresh when `review_query` is set (`REVIEWS_TTL_S` is twice the refresh interval); the board-building Python is negligible. Measure before optimizing it.
 - `~/.claude/jobs/*/state.json`, `claude agents --json` and the conversation files under `~/.claude/projects/` are Claude Code internals that change between versions: read fields defensively, so a missing field leaves a blank rather than raising.
 - Local state lives under `CONFIG` (`TAVLA_HOME`, default `~/.config/tavla/`): `config.toml`, `links.json`, `hidden.json` and `history.json` are user data, the `*-cache.json` files are disposable.
+- Agents loaded from a plugin ignore `hooks`, `permissionMode`, `mcpServers` and `initialPrompt` in their frontmatter: what a session may not do is enforced in `board.gate`, not in an agent file. A subagent's hook input carries its own `agent_type`, not the session's, which is why the gate keeps the session's role by session id.
 - No owner, repository, project number or local path is written into the code, the tests or the docs: they come from `config.toml` (`PROJECTS`, `ISSUE_REPOS`, `SESSION_CWD`, `THEME`), the tests use made-up names (`acme/infra`, `me/todo`), and the docs use `octocat`. With no config file every feature either works or says which key to add.
 
 ## Tests

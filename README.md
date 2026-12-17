@@ -51,6 +51,14 @@ review_query = "is:open draft:false archived:false review-requested:@me -author:
 # The slash command a review session starts with, followed by the PR URL. Default: "/code-review".
 review_skill = "/code-review"
 
+# The agent a review session runs as, in place of review_skill. Empty by default. The
+# plugin's own review agent is "tavla:pr-reviewer" (see "Claude Code plugin").
+review_agent = "tavla:pr-reviewer"
+
+# The agent a coordinator session on an issue runs as. Empty by default, which leaves
+# coordinator sessions off. The plugin's own is "tavla:issue-coordinator".
+coordinator_agent = "tavla:issue-coordinator"
+
 # GitHub Projects whose Status field places a card in a column, in precedence order:
 # the first project that holds the issue wins. The non-Done items of a project marked
 # `backlog = true` become cards even when they are not assigned to you.
@@ -91,7 +99,7 @@ While it runs, the terminal tab is named "Tavla"; the previous name comes back o
 | `home` / `end` | Jump to the first / last card in a column, row in the list view, or session in the sessions panel |
 | `/` | Search: filters the board and the list as you type. Every word must appear in an issue's title, `repo#N`, status, labels, parent issue (its title or `repo#N`) or session names (an unlinked session's name, id or refs), ignoring case. A search also finds finished issues that are off the board: yours closed in the last 30 days, and older ones a session still links to. They show in Done (or by their session state) while the filter is on, and every key works on them, so `n` starts a follow-up session. `enter` moves to the first match and keeps the filter on; `esc` in the box clears it. The status line shows how many issues match |
 | `enter` | On a card: focus its sessions. On a session: attach in a new terminal tab, or in iTerm2 switch to the tab already attached to it. On a deleted session (under the `Deleted` divider in the sessions panel): resume it as a background session under the same id, put it back on its issue, and attach |
-| `n` | New background session on the selected issue (asks for an optional prompt). On a Todo or Backlog issue the box also offers to move it to In Progress on the project its status comes from: ticked by default for Todo, unticked for Backlog. A checkbox at the bottom, unticked by default, attaches to the new session in a new terminal tab. With no issue card selected (an unlinked session, or nothing) it does what `N` does. On a PR card in the review view it starts a review session instead: choose between running `review_skill` (default `/code-review`) on the PR's URL or a custom prompt (the URL is appended when the prompt lacks it), with the same attach checkbox; the session shows on that PR's card |
+| `n` | New background session on the selected issue (asks for an optional prompt). On a Todo or Backlog issue the box also offers to move it to In Progress on the project its status comes from: ticked by default for Todo, unticked for Backlog. With `coordinator_agent` in the config file, a checkbox, unticked by default, starts the session as that agent instead (`claude --bg --agent`), named `coordinator repo#N title`; the prompt is then an optional note to it. A checkbox at the bottom, unticked by default, attaches to the new session in a new terminal tab. With no issue card selected (an unlinked session, or nothing) it does what `N` does. On a PR card in the review view it starts a review session instead: choose between running `review_skill` (default `/code-review`) on the PR's URL, or `review_agent` on it when that is set, or a custom prompt (the URL is appended when the prompt lacks it), with the same attach checkbox; the session shows on that PR's card |
 | `N` | New background session on no issue: asks for a prompt (required), lets Claude Code name the session, and it shows under Unlinked. The same attach checkbox as `n` |
 | `i` | New issue: pick one of the `issue_repos` from the config file (the first is the default), a title and an optional body; `enter` in the title or `ctrl+s` creates it. Then asks for an optional prompt to start a session on it and attach (`esc` skips) |
 | `u` | Update the selected issue's status: lists the Status options of the project its status comes from, the current one highlighted. A number key picks an option at once, or move to one and press `enter`; `esc` cancels. An issue with no status takes one on the first project it is on; a closed issue, or one on none of the `projects`, has no status to change |
@@ -136,7 +144,7 @@ The app is built on `src/tavla/board.py`; `tavla` with a command runs it directl
 tavla dump [--group session|parent] [--force]
 tavla json
 tavla attach <session>
-tavla new <issue> [prompt...]
+tavla new <issue> [prompt...] [--coordinator]
 tavla start <prompt...> [--name name]
 tavla create <title> [--repo owner/repo] [--body text]
 tavla resume <session>
@@ -144,7 +152,10 @@ tavla stop <session>
 tavla rm <session> | --self
 tavla link <session> <issue> | --self <issue>
 tavla unlink <session> [issue]
+tavla gate
 ```
+
+`tavla gate` is not run by hand: it is the plugin's hook (see below) and reads the hook input on stdin.
 
 ## Claude Code plugin
 
@@ -159,7 +170,24 @@ The repository is also a Claude Code plugin, for use inside the sessions the boa
 | `/tavla:link <issue>` | Links the session it runs in to an issue (`tavla link --self`), so the session shows on that card. Claude may also run it itself when a session starts on an issue its first prompt did not name |
 | `/tavla:done` | Deletes the background session it runs in and its worktree (`tavla rm --self`), which also closes a tab Tavla attached to it. Only you can run it, and it stops when `claude rm` refuses, as it does for unpushed commits |
 
-Both need the `tavla` command on `PATH`.
+The plugin also brings agents, for sessions that work on their own until they need you. Name them in the config file (`review_agent`, `coordinator_agent`) to start them from the board, or run one directly with `claude --agent`:
+
+| Agent | Does |
+|---|---|
+| `tavla:pr-reviewer` | Reviews the PR in its first prompt. A light review first (one pass on a small model): what the PR does, its risk, whether it links planned work, concerns with `file:line`, a recommendation to approve, hold or deny, and whether a full review is worth it. Then it waits. Asked for a full review, it runs four lenses in parallel (correctness, standards, decision records, planned work), verifies their findings, and ends with the recommendation and a draft review comment |
+| `tavla:issue-coordinator` | Takes the issue in its first prompt from research through design, plan and implementation to a reviewed draft PR. It spawns other agents for each piece and asks you before every spawn; an approved implementation step is what lets its agent push a branch and open a draft PR. Its state is a plan file (`docs/plans/<repo>-<number>.md` in the session's directory when `docs/plans/` exists, else `.tavla/plans/`), so a stopped session picks up where it was |
+| `tavla:pr-review-lens`, `tavla:issue-worker` | The agents those two spawn: one review lens or the verifier, and one piece of research, design or implementation |
+
+The review lenses check a change against the repository's own rules and decision records. `~/.config/tavla/review.md`, when it exists, names what else applies: your organisation's standards, where its decision records live, the goals planned work serves, or lenses of your own. The review agent reads it before a full review.
+
+A hook (`hooks/hooks.json`, running `tavla gate`) holds these sessions to their role, whatever the agents are told:
+
+- A review session, and every agent in it, cannot write to GitHub or push: `gh pr review`, `merge`, `comment` and the other writing `gh pr` and `gh issue` commands, `git push`, and `gh api` calls that write are refused. Posting the review is yours.
+- A coordinator session, and every agent in it, can push and open PRs but cannot run `gh pr review`, `gh pr merge` or `gh pr ready`, or the API calls behind them.
+
+A session has a role when it was started as one of the agents above or as the `review_agent` or `coordinator_agent` of the config file; the role is recorded by session id in `~/.config/tavla/roles/`. The hook matches command text, so it stops an agent that forgets its instructions, not a script written to get around it. It runs on every Bash call of every session while the plugin is enabled, and passes everything in sessions without a role.
+
+The skills and the hook need the `tavla` command on `PATH`; without it the hook refuses nothing.
 
 ## Where the data comes from
 

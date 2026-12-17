@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import re
 from datetime import UTC, datetime, timedelta
@@ -186,6 +187,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "STATUS_FIELDS", {})
     monkeypatch.setattr(core, "REVIEW_QUERY", "")
     monkeypatch.setattr(core, "REVIEW_SKILL", "/code-review")
+    monkeypatch.setattr(core, "REVIEW_AGENT", "")
+    monkeypatch.setattr(core, "COORDINATOR_AGENT", "")
     monkeypatch.setattr(core, "run", fake_run)
     monkeypatch.setattr(core, "graphql", fake_graphql)
     GRAPHQL_CALLS.clear()
@@ -831,7 +834,7 @@ def test_tui_new_issue_defaults_to_personal_then_starts_and_attaches_a_session(m
         "create_issue",
         lambda repo, title, body="", assign=True: created.append((repo, title, body, assign)) or {"key": f"{repo}#77", "url": f"https://github.com/{repo}/issues/77", "title": title},
     )
-    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="": started.append((target, prompt)) or "dddd4444")
+    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="", coordinator=False: started.append((target, prompt)) or "dddd4444")
     monkeypatch.setattr(core, "attach", lambda sid, title="", dry_run=False, cwd="": attached.append(sid) or "")
 
     async def scenario():
@@ -975,7 +978,7 @@ def test_tui_new_session_offers_in_progress_only_on_todo_cards(monkeypatch):
     from tavla import tui
 
     started, moved = [], []
-    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="": started.append(target) or "dddd4444")
+    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="", coordinator=False: started.append(target) or "dddd4444")
     monkeypatch.setattr(core, "start_progress", lambda card: moved.append(card["key"]) or True)
 
     async def scenario():
@@ -1096,7 +1099,7 @@ def test_tui_new_session_on_a_backlog_card_offers_in_progress_unticked(monkeypat
 
     monkeypatch.setitem(PROJECTS, "me", BACKLOG)
     started, moved = [], []
-    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="": started.append(target) or "dddd4444")
+    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="", coordinator=False: started.append(target) or "dddd4444")
     monkeypatch.setattr(core, "start_progress", lambda card: moved.append(card["key"]) or True)
 
     async def scenario():
@@ -1134,7 +1137,7 @@ def test_tui_new_session_attaches_only_when_ticked(monkeypatch):
     from tavla import tui
 
     attached = []
-    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="": "dddd4444")
+    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="", coordinator=False: "dddd4444")
     monkeypatch.setattr(core, "new_unlinked_session", lambda prompt, name="": "eeee5555")
     monkeypatch.setattr(core, "attach", lambda sid, title="", dry_run=False, cwd="": attached.append(sid) or "")
 
@@ -1257,7 +1260,7 @@ def test_tui_search_finds_recently_closed_issues_and_starts_a_session_on_one(mon
     from tavla import tui
 
     started = []
-    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="": started.append(target) or "dddd4444")
+    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="", coordinator=False: started.append(target) or "dddd4444")
 
     async def scenario():
         app = tui.BoardApp()
@@ -1372,7 +1375,7 @@ def test_tui_shift_n_and_n_off_a_card_start_an_unlinked_session(monkeypatch):
 
     started, on_issue = [], []
     monkeypatch.setattr(core, "new_unlinked_session", lambda prompt, name="": started.append(prompt) or "dddd4444")
-    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="": on_issue.append(target) or "dddd4444")
+    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="", coordinator=False: on_issue.append(target) or "dddd4444")
 
     async def scenario():
         app = tui.BoardApp()
@@ -1579,7 +1582,7 @@ def test_tui_new_session_refreshes_before_moving_the_issue_to_in_progress(monkey
     from tavla import tui
 
     order = []
-    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="": "dddd4444")
+    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="", coordinator=False: "dddd4444")
     monkeypatch.setattr(core, "start_progress", lambda card: order.append("progress") or True)
 
     async def scenario():
@@ -1632,7 +1635,7 @@ def test_tui_prompt_box_moves_by_word_and_edits_in_external_editor(tmp_path, mon
             await pilot.pause()
 
     asyncio.run(scenario())
-    assert answers == [("first line\nsecond line", False, False)]
+    assert answers == [("first line\nsecond line", False, False, False)]
 
 
 def test_tui_one_line_fields_move_by_word():
@@ -2694,5 +2697,141 @@ def test_tui_n_on_review_card_custom_prompt(monkeypatch):
             await app.workers.wait_for_complete()
             assert [c for c in calls if c[:2] == ["claude", "--bg"]] == [["claude", "--bg", "look at the migration\n\nhttps://github.com/acme/infra/pull/412"]]
             assert core.load_links()["dddd4444"] == ["review:acme/infra#412"]
+
+    asyncio.run(scenario())
+
+
+def test_load_config_reads_agent_keys():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "config.toml").write_text('review_agent = "tavla:pr-reviewer"\ncoordinator_agent = " tavla:issue-coordinator "\n')
+    core.load_config()
+    assert (core.REVIEW_AGENT, core.COORDINATOR_AGENT) == ("tavla:pr-reviewer", "tavla:issue-coordinator")
+
+
+def test_new_review_session_runs_the_review_agent_when_set(monkeypatch):
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    monkeypatch.setattr(core, "REVIEW_AGENT", "tavla:pr-reviewer")
+    pr = {"key": "acme/infra#412", "url": "https://github.com/acme/infra/pull/412", "title": "Add a retry"}
+    assert core.new_review_session(pr) == "dddd4444"
+    assert calls[-1] == ["claude", "--bg", "--agent", "tavla:pr-reviewer", "--name", "review infra#412 Add a retry", "https://github.com/acme/infra/pull/412"]
+    assert core.load_links() == {"dddd4444": ["review:acme/infra#412"]}
+    core.new_review_session(pr, "look at the migration")  # a custom prompt stays a plain session
+    assert calls[-1] == ["claude", "--bg", "look at the migration\n\nhttps://github.com/acme/infra/pull/412"]
+
+
+def test_new_session_as_coordinator_runs_the_coordinator_agent(monkeypatch):
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    with pytest.raises(ValueError, match="coordinator_agent"):
+        core.new_session("acme/infra#9", "", "Assigned but untouched", coordinator=True)
+    monkeypatch.setattr(core, "COORDINATOR_AGENT", "tavla:issue-coordinator")
+    assert core.main(["new", "acme/infra#9", "--coordinator"]) == 0
+    assert calls[-1] == ["claude", "--bg", "--agent", "tavla:issue-coordinator", "--name", "coordinator infra#9", "https://github.com/acme/infra/issues/9"]
+    core.new_session("acme/infra#9", "start with the tests", "Assigned but untouched", coordinator=True)
+    assert calls[-1][4:] == ["--name", "coordinator infra#9 Assigned but untouched", "https://github.com/acme/infra/issues/9\n\nstart with the tests"]
+    assert core.load_links() == {"dddd4444": ["acme/infra#9"]}
+    core.new_session("acme/infra#9", "", "Assigned but untouched")  # without the flag nothing changes
+    assert "--agent" not in calls[-1]
+
+
+def bash(command, agent_type="", session_id="s-1", agent_id=None):
+    return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}, "session_id": session_id, "agent_type": agent_type, "agent_id": agent_id}
+
+
+def denied(event):
+    answer = core.gate(event)
+    return bool(answer) and answer["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_gate_keeps_a_review_session_from_writing_to_github():
+    for command in (
+        "gh pr review 412 --approve",
+        "gh pr review --help",
+        "cd repo && gh pr merge 412 --squash",
+        "gh pr comment 412 --body-file r.md",
+        "gh issue comment 9 --body hi",
+        "git push origin HEAD",
+        "git -C /w/repo push",
+        "gh api repos/acme/infra/pulls/412/reviews -f event=APPROVE",
+        "gh api -X POST repos/acme/infra/issues/9/comments --input c.json",
+        "gh api graphql -f query='mutation { addPullRequestReview(input: {}) { clientMutationId } }'",
+    ):
+        assert denied(bash(command, "tavla:pr-reviewer")), command
+    for command in (
+        "gh pr view 412 --comments",
+        "gh pr diff 412",
+        "gh pr checks 412",
+        "git log --grep push",
+        "git fetch origin && git diff origin/main...HEAD",
+        "gh api repos/acme/infra/pulls/412/files",
+        "gh api -X GET search/issues -f q=repo:acme/infra",
+        "gh api graphql -f query='{ viewer { login } }'",
+    ):
+        assert core.gate(bash(command, "tavla:pr-reviewer")) is None, command
+
+
+def test_gate_holds_every_agent_in_a_gated_session_to_its_role():
+    assert core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:pr-reviewer"}) is None
+    assert (core.CONFIG / "roles" / "s-1").read_text() == "review\n"
+    assert denied(bash("gh pr review 412 --approve", "general-purpose", agent_id="a1"))  # a subagent reports its own type
+    assert core.gate(bash("gh pr review 412 --approve", "general-purpose", session_id="s-2", agent_id="a1")) is None  # another session
+    assert core.gate(bash("gh pr review 412 --approve", "", session_id="s-3")) is None  # a plain session
+    assert not (core.CONFIG / "roles" / "s-3").exists()
+
+
+def test_gate_lets_a_coordinator_session_push_and_open_prs_but_not_merge():
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
+    for command in ("git push -u origin fix-retry", "gh pr create --draft --title x --body y", "gh issue comment 9 --body done"):
+        assert core.gate(bash(command, "tavla:issue-worker", agent_id="a1")) is None, command
+    for command in ("gh pr merge 412 --squash", "gh pr ready 412", "gh pr review 412 --approve", "gh api -X PUT repos/acme/infra/pulls/412/merge"):
+        assert denied(bash(command, "tavla:issue-worker", agent_id="a1")), command
+    # Its review of its own diff runs as the review agent, which is held to both roles.
+    assert denied(bash("git push", "tavla:pr-review-lens", agent_id="a2"))
+
+
+def test_gate_counts_the_agents_named_in_the_config_file(monkeypatch):
+    monkeypatch.setattr(core, "REVIEW_AGENT", "mine:careful-reviewer")
+    assert denied(bash("gh pr review 412 --approve", "mine:careful-reviewer"))
+    assert core.gate(bash("gh pr review 412 --approve", "mine:other", session_id="s-2")) is None
+
+
+def test_gate_command_answers_the_hook_on_stdout(monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(bash("gh pr merge 412", "tavla:pr-reviewer"))))
+    assert core.main(["gate"]) == 0
+    assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(bash("gh pr view 412", "tavla:pr-reviewer"))))
+    assert core.main(["gate"]) == 0 and capsys.readouterr().out == ""
+
+
+def test_tui_new_session_offers_the_coordinator_when_configured(monkeypatch):
+    from tavla import tui
+
+    started = []
+    monkeypatch.setattr(core, "new_session", lambda target, prompt="", title="", coordinator=False: started.append((target, coordinator)) or "dddd4444")
+    monkeypatch.setattr(core, "start_progress", lambda card: True)
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            col = app.query_one("#col-todo")
+            col.focus()
+            col.index = next(i for i, it in enumerate(col.children) if it.card["key"] == "acme/infra#11")
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            assert not app.screen.query("#as-coordinator")  # no coordinator_agent: the box is as before
+            await pilot.press("escape")
+            monkeypatch.setattr(core, "COORDINATOR_AGENT", "tavla:issue-coordinator")
+            await pilot.press("n")
+            await pilot.pause()
+            box = app.screen.query_one("#as-coordinator", tui.Checkbox)
+            assert box.value is False
+            box.value = True
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            assert started == [("https://github.com/acme/infra/issues/11", True)]
 
     asyncio.run(scenario())
