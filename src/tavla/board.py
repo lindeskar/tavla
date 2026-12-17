@@ -6,6 +6,7 @@ The terminal app (tui.py) imports it; `tavla json` prints the board for scripts.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -46,6 +47,11 @@ REVIEW_SKILL = "/code-review"
 REVIEW_AGENT = ""
 # The agent a coordinator session on an issue runs as; empty turns coordinator sessions off.
 COORDINATOR_AGENT = ""
+# Start a session by itself on each PR that newly needs my review / each issue newly assigned to me (`dispatch`).
+AUTO_REVIEW = False
+AUTO_COORDINATE = False
+# The most sessions one dispatch run starts; the rest wait for the next run.
+DISPATCH_MAX = 3
 # The agents of this repository's plugin and the role `tavla gate` holds their sessions to.
 GATED_AGENTS = {"pr-reviewer": "review", "pr-review-lens": "review", "issue-coordinator": "coordinator", "issue-worker": "coordinator"}
 # A manual link to a PR under review, kept in links.json beside the issue keys.
@@ -112,8 +118,8 @@ Ref = tuple[str, str, int]
 
 
 def load_config() -> None:
-    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT and COORDINATOR_AGENT from CONFIG/config.toml; a missing file leaves the defaults."""
-    global PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT
+    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT, AUTO_REVIEW, AUTO_COORDINATE and DISPATCH_MAX from CONFIG/config.toml; a missing file leaves the defaults."""
+    global PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT, AUTO_REVIEW, AUTO_COORDINATE, DISPATCH_MAX
     path = CONFIG / "config.toml"
     try:
         cfg = tomllib.loads(path.read_text())
@@ -139,6 +145,18 @@ def load_config() -> None:
     wrong = [k for k, v in review.items() if not isinstance(v, str)]
     if wrong:
         raise ValueError(f"{path}: {wrong[0]} must be a string, got {review[wrong[0]]!r}")
+    auto = {k: cfg.get(k, False) for k in ("auto_review", "auto_coordinate")}
+    wrong = [k for k, v in auto.items() if not isinstance(v, bool)]
+    if wrong:
+        raise ValueError(f"{path}: {wrong[0]} must be true or false, got {auto[wrong[0]]!r}")
+    if auto["auto_review"] and not review["review_query"].strip():
+        raise ValueError(f"{path}: auto_review needs review_query")
+    if auto["auto_coordinate"] and not review["coordinator_agent"].strip():
+        raise ValueError(f"{path}: auto_coordinate needs coordinator_agent")
+    most = cfg.get("dispatch_max", DISPATCH_MAX)
+    if isinstance(most, bool) or not isinstance(most, int) or most < 1:
+        raise ValueError(f"{path}: dispatch_max must be a whole number, 1 or more, got {most!r}")
+    AUTO_REVIEW, AUTO_COORDINATE, DISPATCH_MAX = auto["auto_review"], auto["auto_coordinate"], most
     PROJECTS, ISSUE_REPOS, TERMINAL, UNLINKED_DAYS = projects, repos, terminal, days
     REVIEW_QUERY, REVIEW_SKILL = review["review_query"], review["review_skill"]
     REVIEW_AGENT, COORDINATOR_AGENT = review["review_agent"].strip(), review["coordinator_agent"].strip()
@@ -1450,6 +1468,92 @@ def resolve_session(needle: str) -> dict:
     return matches[0]
 
 
+# --- dispatch: sessions started by themselves -------------------------------------
+
+
+def cache_is_current(name: str, ttl: float) -> bool:
+    """Whether GitHub answered for this list recently enough that what is missing from it is really gone or not yet there."""
+    try:
+        return time.time() - json.loads((CONFIG / name).read_text())["at"] < 2 * ttl + 60
+    except FileNotFoundError, json.JSONDecodeError, KeyError, TypeError:
+        return False
+
+
+def load_dispatch_state() -> dict:
+    """dispatch.json: per kind, the keys dispatch has already seen; None until the kind's first run, which only records what is there."""
+    try:
+        state = json.loads((CONFIG / "dispatch.json").read_text())
+    except FileNotFoundError, json.JSONDecodeError:
+        state = {}
+    state = state if isinstance(state, dict) else {}
+    return {kind: state.get(kind) if isinstance(state.get(kind), list) else None for kind in ("reviews", "issues")}
+
+
+def dispatch(board: dict, dry_run: bool = False) -> list[dict]:
+    """Start a review session on each PR that newly needs my review (auto_review) and a coordinator session on each
+    issue newly assigned to me (auto_coordinate); returns what was started as {"kind", "key", "title", "id" or "error"}.
+
+    Only arrivals count: a kind's first run records what is there and starts nothing, and a kind that is switched off
+    forgets its record, so switching it on again starts from the then current lists. An arrival that already has a
+    session, live or deleted, is left alone. At most DISPATCH_MAX sessions start per run; the rest wait for the next.
+    A list GitHub has not answered for lately is skipped. A lock keeps two runs (the app and a timer) from starting twice."""
+    if board.get("isOffline") or not (AUTO_REVIEW or AUTO_COORDINATE or (CONFIG / "dispatch.json").exists()):
+        return []
+    CONFIG.mkdir(parents=True, exist_ok=True)
+    with (CONFIG / "dispatch.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return []
+        state = load_dispatch_state()
+        assigned = set()
+        with suppress(FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
+            assigned = {f"{i['repository']['nameWithOwner']}#{i['number']}".lower() for i in json.loads((CONFIG / "assigned-cache.json").read_text())["items"]}
+        kinds = [
+            ("reviews", AUTO_REVIEW, cache_is_current("reviews-cache.json", REVIEWS_TTL_S), [c for c in board["reviews"]["needs"] if c.get("inSearch")]),
+            ("issues", AUTO_COORDINATE, cache_is_current("assigned-cache.json", ASSIGNED_TTL_S), [c for c in board["cards"] if c["key"] in assigned and c["isOpen"]]),
+        ]
+        started: list[dict] = []
+        for kind, enabled, current, cards in kinds:
+            if not enabled:
+                state[kind] = None
+                continue
+            if not current:
+                continue
+            if state[kind] is None:
+                state[kind] = sorted(c["key"] for c in cards)
+                continue
+            seen = set(state[kind])
+            for card in cards:
+                if card["key"] in seen:
+                    continue
+                if card["sessions"] or card.get("pastSessions"):
+                    seen.add(card["key"])
+                    continue
+                if len(started) >= DISPATCH_MAX:
+                    break
+                entry = {"kind": "review" if kind == "reviews" else "coordinator", "key": card["key"], "title": card["title"]}
+                if not dry_run:
+                    try:
+                        entry["id"] = new_review_session(card) if kind == "reviews" else new_session(card["url"], "", card["title"], coordinator=True)
+                    except Exception as err:  # noqa: BLE001 - one failed start must not cost the others, nor repeat every run
+                        entry["error"] = str(err)
+                    seen.add(card["key"])
+                started.append(entry)
+            state[kind] = sorted(seen)
+        if not dry_run:
+            (CONFIG / "dispatch.json").write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        return started
+
+
+def dispatch_text(started: list[dict], dry_run: bool = False) -> str:
+    lines = []
+    for e in started:
+        what = f"{e['kind']} session on {e['key']} ({e['title']})"
+        lines.append(f"Could not start a {what}: {e['error']}" if "error" in e else f"Would start a {what}" if dry_run else f"Started {e['id']}: {what}")
+    return "\n".join(lines)
+
+
 # --- gate: what a review or coordinator session may not run ----------------------
 
 GH_WRITE = r"\bgh\s+(?:pr|issue)\s+(?:review|merge|comment|ready|close|reopen|edit|create|delete|lock|unlock|transfer|pin|unpin|develop|update-branch|revert)\b"
@@ -1537,6 +1641,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("issue")
     p.add_argument("prompt", nargs="*")
     p.add_argument("--coordinator", action="store_true", help="run it as coordinator_agent from config.toml")
+    p = sub.add_parser("dispatch", help="start sessions on new review requests and newly assigned issues, as auto_review and auto_coordinate in config.toml say")
+    p.add_argument("--dry-run", action="store_true", help="say what would start; start and record nothing")
     sub.add_parser("gate", help="Claude Code hook: hold review and coordinator sessions to their role (reads the hook input on stdin)")
     p = sub.add_parser("start", help="start a background session on no issue")
     p.add_argument("prompt", nargs="+")
@@ -1581,6 +1687,12 @@ def main(argv: list[str] | None = None) -> int:
             s = own_session()
             set_session_status(s["id"], " ".join(a.text))
             print(f"Status of {s['id']} {'set' if a.text else 'cleared'}.")
+        elif a.cmd == "dispatch":
+            if not (AUTO_REVIEW or AUTO_COORDINATE):
+                raise ValueError("nothing to dispatch: set auto_review or auto_coordinate in config.toml")
+            text = dispatch_text(dispatch(build_board(), a.dry_run), a.dry_run)
+            if text:
+                print(text)
         elif a.cmd == "gate":
             answer = gate(json.loads(sys.stdin.read() or "{}"))
             if answer:

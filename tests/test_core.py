@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import re
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -189,6 +190,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "REVIEW_SKILL", "/code-review")
     monkeypatch.setattr(core, "REVIEW_AGENT", "")
     monkeypatch.setattr(core, "COORDINATOR_AGENT", "")
+    monkeypatch.setattr(core, "AUTO_REVIEW", False)
+    monkeypatch.setattr(core, "AUTO_COORDINATE", False)
+    monkeypatch.setattr(core, "DISPATCH_MAX", 3)
     monkeypatch.setattr(core, "run", fake_run)
     monkeypatch.setattr(core, "graphql", fake_graphql)
     GRAPHQL_CALLS.clear()
@@ -2895,5 +2899,123 @@ def test_tui_sessions_panel_lists_the_coordinator_first_on_two_lines():
             assert rows[0].sess["id"] == "ffff6666" and rows[0].size.height == 2 and rows[1].size.height == 1
             assert str(rows[0].query_one(".s-status", tui.Label).content) == "plan: waiting for approval"
             assert str(rows[0].query_one(".s-name", tui.Label).content).startswith("◆ ")
+
+    asyncio.run(scenario())
+
+
+def test_load_config_reads_dispatch_keys():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    cfg = core.CONFIG / "config.toml"
+    cfg.write_text('review_query = "review-requested:@me"\ncoordinator_agent = "tavla:issue-coordinator"\nauto_review = true\nauto_coordinate = true\ndispatch_max = 2\n')
+    core.load_config()
+    assert (core.AUTO_REVIEW, core.AUTO_COORDINATE, core.DISPATCH_MAX) == (True, True, 2)
+    for text, word in (("auto_review = true\n", "review_query"), ("auto_coordinate = true\n", "coordinator_agent"), ('auto_review = "yes"\n', "true or false"), ("dispatch_max = 0\n", "dispatch_max")):
+        cfg.write_text(text)
+        core.REVIEW_QUERY = core.COORDINATOR_AGENT = ""  # a key left out keeps the value loaded before
+        with pytest.raises(ValueError, match=word):
+            core.load_config()
+
+
+def dispatch_board(issues=(), reviews=(), with_session=()):
+    """A board and its caches as GitHub just answered them: assigned issues and PRs needing review, by number."""
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    items = [{"repository": {"nameWithOwner": "acme/infra"}, "number": n} for n in issues]
+    (core.CONFIG / "assigned-cache.json").write_text(json.dumps({"at": time.time(), "items": items}))
+    (core.CONFIG / "reviews-cache.json").write_text(json.dumps({"at": time.time(), "items": []}))
+    sessions = lambda n: [{"id": "old"}] if n in with_session else []
+    cards = [{"key": f"acme/infra#{n}", "url": f"https://github.com/acme/infra/issues/{n}", "title": f"Issue {n}", "isOpen": True, "sessions": sessions(n), "pastSessions": []} for n in issues]
+    needs = [{"key": f"acme/infra#{n}", "url": f"https://github.com/acme/infra/pull/{n}", "title": f"PR {n}", "inSearch": True, "sessions": sessions(n), "pastSessions": []} for n in reviews]
+    return {"cards": cards, "reviews": {"needs": needs, "approved": []}, "isOffline": False}
+
+
+def test_dispatch_starts_sessions_only_on_arrivals(monkeypatch):
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    monkeypatch.setattr(core, "AUTO_REVIEW", True)
+    monkeypatch.setattr(core, "AUTO_COORDINATE", True)
+    monkeypatch.setattr(core, "REVIEW_AGENT", "tavla:pr-reviewer")
+    monkeypatch.setattr(core, "COORDINATOR_AGENT", "tavla:issue-coordinator")
+    assert core.dispatch(dispatch_board(issues=[1, 2], reviews=[50])) == [] and calls == []  # the first run only records what is there
+    assert core.dispatch(dispatch_board(issues=[1, 2], reviews=[50])) == [] and calls == []
+    assert core.dispatch(dispatch_board(issues=[1, 2, 3], reviews=[50, 51]), dry_run=True) == [
+        {"kind": "review", "key": "acme/infra#51", "title": "PR 51"},
+        {"kind": "coordinator", "key": "acme/infra#3", "title": "Issue 3"},
+    ]
+    assert calls == []
+    started = core.dispatch(dispatch_board(issues=[1, 2, 3], reviews=[50, 51]))
+    assert [(e["kind"], e["key"], e["id"]) for e in started] == [("review", "acme/infra#51", "dddd4444"), ("coordinator", "acme/infra#3", "dddd4444")]
+    assert [c[:4] for c in calls] == [["claude", "--bg", "--agent", "tavla:pr-reviewer"], ["claude", "--bg", "--agent", "tavla:issue-coordinator"]]
+    assert calls[0][-1] == "https://github.com/acme/infra/pull/51" and calls[1][-1] == "https://github.com/acme/infra/issues/3"
+    assert "Started dddd4444: coordinator session on acme/infra#3 (Issue 3)" in core.dispatch_text(started)
+    assert core.dispatch(dispatch_board(issues=[1, 2, 3], reviews=[50, 51])) == [] and len(calls) == 2  # never twice
+
+
+def test_dispatch_leaves_arrivals_with_a_session_and_caps_a_run(monkeypatch):
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    monkeypatch.setattr(core, "AUTO_COORDINATE", True)
+    monkeypatch.setattr(core, "COORDINATOR_AGENT", "tavla:issue-coordinator")
+    monkeypatch.setattr(core, "DISPATCH_MAX", 2)
+    core.dispatch(dispatch_board())
+    board = lambda: dispatch_board(issues=[1, 2, 3, 4], reviews=[50], with_session=[1])
+    assert [e["key"] for e in core.dispatch(board())] == ["acme/infra#2", "acme/infra#3"]  # #1 has a session; reviews are off
+    assert [e["key"] for e in core.dispatch(board())] == ["acme/infra#4"]  # the rest of the cap, on the next run
+    assert core.dispatch(board()) == [] and len(calls) == 3
+
+
+def test_dispatch_skips_stale_lists_and_forgets_a_kind_that_is_switched_off(monkeypatch):
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    monkeypatch.setattr(core, "AUTO_COORDINATE", True)
+    monkeypatch.setattr(core, "COORDINATOR_AGENT", "tavla:issue-coordinator")
+    core.dispatch(dispatch_board(issues=[1]))
+    stale = dispatch_board(issues=[1, 2])
+    (core.CONFIG / "assigned-cache.json").write_text(json.dumps({"at": time.time() - 86_400, "items": [{"repository": {"nameWithOwner": "acme/infra"}, "number": n} for n in (1, 2)]}))
+    assert core.dispatch(stale) == []  # GitHub has not answered lately
+    assert core.dispatch({**dispatch_board(issues=[1, 2]), "isOffline": True}) == []
+    monkeypatch.setattr(core, "AUTO_COORDINATE", False)
+    assert core.dispatch(dispatch_board(issues=[1, 2])) == [] and core.load_dispatch_state()["issues"] is None
+    monkeypatch.setattr(core, "AUTO_COORDINATE", True)
+    assert core.dispatch(dispatch_board(issues=[1, 2])) == [] and calls == []  # switched on again: #2 arrived while it was off
+    assert [e["key"] for e in core.dispatch(dispatch_board(issues=[1, 2, 3]))] == ["acme/infra#3"]
+
+
+def test_dispatch_reports_a_failed_start_once(monkeypatch):
+    monkeypatch.setattr(core, "AUTO_COORDINATE", True)
+    monkeypatch.setattr(core, "COORDINATOR_AGENT", "tavla:issue-coordinator")
+    core.dispatch(dispatch_board())
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("no such agent")
+
+    monkeypatch.setattr(core, "new_session", boom)
+    started = core.dispatch(dispatch_board(issues=[1]))
+    assert started == [{"kind": "coordinator", "key": "acme/infra#1", "title": "Issue 1", "error": "no such agent"}]
+    assert core.dispatch_text(started) == "Could not start a coordinator session on acme/infra#1 (Issue 1): no such agent"
+    assert core.dispatch(dispatch_board(issues=[1])) == []
+
+
+def test_dispatch_command_needs_a_kind_switched_on(capsys):
+    assert core.main(["dispatch"]) == 1 and "auto_review or auto_coordinate" in capsys.readouterr().err
+
+
+def test_tui_refresh_dispatches_and_says_what_started(monkeypatch):
+    from tavla import tui
+
+    monkeypatch.setattr(core, "AUTO_COORDINATE", True)
+    boards, said = [], []
+    monkeypatch.setattr(
+        core, "dispatch", lambda board, dry_run=False: boards.append(board) or ([{"kind": "coordinator", "key": "acme/infra#3", "title": "Issue 3", "id": "dddd4444"}] if len(boards) == 1 else [])
+    )
+    monkeypatch.setattr(tui.BoardApp, "desktop_alert", lambda self, text: said.append(text))
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert said == ["Started dddd4444: coordinator session on acme/infra#3 (Issue 3)"]
+            assert len(boards) >= 2  # the start is followed by a refresh, which finds nothing more
 
     asyncio.run(scenario())

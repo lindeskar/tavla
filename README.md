@@ -59,6 +59,14 @@ review_agent = "tavla:pr-reviewer"
 # coordinator sessions off. The plugin's own is "tavla:issue-coordinator".
 coordinator_agent = "tavla:issue-coordinator"
 
+# Start a session by itself on each PR that newly needs your review (needs review_query)
+# and on each issue newly assigned to you (needs coordinator_agent). Both false by default.
+auto_review = true
+auto_coordinate = true
+
+# The most sessions one dispatch run starts; the rest wait for the next run. Default: 3.
+dispatch_max = 3
+
 # GitHub Projects whose Status field places a card in a column, in precedence order:
 # the first project that holds the issue wins. The non-Done items of a project marked
 # `backlog = true` become cards even when they are not assigned to you.
@@ -153,10 +161,24 @@ tavla rm <session> | --self
 tavla link <session> <issue> | --self <issue>
 tavla unlink <session> [issue]
 tavla status --self [text...]
+tavla dispatch [--dry-run]
 tavla gate
 ```
 
 `tavla gate` is not run by hand: it is the plugin's hook (see below) and reads the hook input on stdin.
+
+## Sessions that start by themselves
+
+With `auto_review` or `auto_coordinate` in the config file, Tavla starts sessions on what arrives, on every refresh while the app runs:
+
+- `auto_review`: a review session (as `n` on a review card starts it: `review_agent` when set, else `review_skill`) on each PR that newly shows under Needs review.
+- `auto_coordinate`: a coordinator session (`coordinator_agent`) on each open issue newly assigned to you.
+
+Only arrivals count. The first run after a kind is switched on records what is already there and starts nothing, and switching a kind off forgets that record, so your existing issues and review requests never start a session. An arrival that already has a session, live or deleted, is left alone, as is everything after the first `dispatch_max` starts of a run, until the next run. Nothing starts from cached data: a list GitHub has not answered for lately is skipped, and so is everything while GitHub is rate-limited. What was started shows as a toast and a desktop notification; a start that fails is reported once and not tried again. `~/.config/tavla/dispatch.json` holds the record.
+
+Starting sessions by hand works as before, and the sessions started here are ordinary ones: attach, stop and delete them as any other.
+
+`tavla dispatch` does one such run without the app, and `--dry-run` only says what it would start. To keep dispatching while the app is closed, run it from a timer, e.g. a launchd agent in `~/Library/LaunchAgents/` with `StartInterval` 300 whose `PATH` holds `tavla`, `claude` and `gh`. The app and a timer can run side by side: a lock keeps them from starting the same session twice.
 
 ## Claude Code plugin
 

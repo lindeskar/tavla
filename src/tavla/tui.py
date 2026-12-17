@@ -991,9 +991,27 @@ class BoardApp(App):
             else:
                 if alerts:
                     self.desktop_alert(alert_text(alerts))
+        if (core.AUTO_REVIEW or core.AUTO_COORDINATE) and not data.get("isOffline"):
+            self.dispatch(data)
         if self.refresh_queued is not None:
             force, self.refresh_queued = self.refresh_queued, None
             self.action_refresh(force)
+
+    @work(thread=True, exclusive=True, group="dispatch")
+    def dispatch(self, data: dict) -> None:
+        """Start the sessions auto_review and auto_coordinate ask for on this board's arrivals, and say what started."""
+        try:
+            started = core.dispatch(data)
+        except Exception as err:  # noqa: BLE001
+            self.call_from_thread(self.notify, f"Could not dispatch: {err}", severity="error", markup=False)
+            return
+        if started:
+            text = core.dispatch_text(started).replace("\n", " · ")
+            if any("error" in e for e in started):
+                self.call_from_thread(self.notify, text, severity="error", markup=False)
+            else:
+                self.call_from_thread(self.desktop_alert, text)
+            self.call_from_thread(self.action_refresh)
 
     def desktop_alert(self, text: str) -> None:
         """OSC 9 is the terminal's own notification (iTerm2, Ghostty); the toast covers the rest."""
