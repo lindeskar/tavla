@@ -2973,6 +2973,18 @@ def test_gate_still_matches_a_heredoc_fed_to_a_program_or_a_write_after_it(origi
     assert denied(bash('gh api graphql --input - <<\'EOF\'\n{"query": "mutation { closeIssue(input: {}) { clientMutationId } }"}\nEOF', session_id="s-2"))
 
 
+def test_gate_matches_a_command_substitution_in_an_unquoted_heredoc_written_to_a_file(origins):
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-2", "agent_type": "tavla:pr-reviewer"})
+    for body in ("result: $(gh pr merge 1)\n", "result: `gh pr merge 1`\n"):
+        for session in ("s-1", "s-2"):
+            for opening in ("cat > /tmp/x.md <<EOF", "tee /tmp/x.md <<EOF"):
+                assert denied({**bash(f"{opening}\n{body}EOF", session_id=session), "cwd": "/w/infra"}), (session, opening, body)
+            # A quoted delimiter keeps bash from expanding the body, so it stays text.
+            for opening in ("cat > /tmp/x.md <<'EOF'", 'cat > /tmp/x.md <<"EOF"'):
+                assert core.gate({**bash(f"{opening}\n{body}EOF", session_id=session), "cwd": "/w/infra"}) is None, (session, opening, body)
+
+
 def test_gate_holds_a_coordinator_to_the_repositories_approved(origins):
     core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
     ask("Repos: acme/infra — approve?", "Approve")
