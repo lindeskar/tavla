@@ -1579,14 +1579,18 @@ def dispatch_text(started: list[dict], dry_run: bool = False) -> str:
 # --- gate: what a review or coordinator session may not run ----------------------
 
 GH_WRITE = r"\bgh\s+(?:pr|issue)\s+(?:review|merge|comment|ready|close|reopen|edit|create|delete|lock|unlock|transfer|pin|unpin|develop|update-branch|revert)\b"
+GIT_PUSH = r"\bgit((?:\s+-[cC]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*)\s+push\b(.*)"
+GH_API_WRITE = [
+    r"\bgh\s+api\b(?=.*\bmutation\b)",
+    r"\bgh\s+api\b(?!\s+graphql\b)(?=.*\s(?:-X|--method)[\s=]*(?!GET\b)\w)",
+    r"\bgh\s+api\b(?!\s+graphql\b)(?!.*\s(?:-X|--method)[\s=]*GET\b)(?=.*\s(?:-f|-F|--field|--raw-field|--input)\b)",
+]
 GATE_DENY = {
     # A review ends as a recommendation in the session: nothing is written to GitHub or pushed.
     "review": [
         (GH_WRITE, "a review session writes nothing to GitHub"),
-        (r"\bgit(?:\s+-[cC]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+push\b", "a review session pushes nothing"),
-        (r"\bgh\s+api\b(?=.*\bmutation\b)", "a review session writes nothing to GitHub"),
-        (r"\bgh\s+api\b(?!\s+graphql\b)(?=.*\s(?:-X|--method)[\s=]*(?!GET\b)\w)", "a review session writes nothing to GitHub"),
-        (r"\bgh\s+api\b(?!\s+graphql\b)(?!.*\s(?:-X|--method)[\s=]*GET\b)(?=.*\s(?:-f|-F|--field|--raw-field|--input)\b)", "a review session writes nothing to GitHub"),
+        (GIT_PUSH, "a review session pushes nothing"),
+        *((pattern, "a review session writes nothing to GitHub") for pattern in GH_API_WRITE),
     ],
     # A coordinator's implementers push and open draft PRs; approving, merging and un-drafting stay with the user.
     "coordinator": [
@@ -1623,16 +1627,98 @@ def gate(event: dict) -> dict | None:
                 marker.parent.mkdir(parents=True, exist_ok=True)
                 marker.write_text(own + "\n")
                 session_role = own
+    roles = [r for r in dict.fromkeys((own, session_role)) if r]
+    if event.get("hook_event_name") == "PostToolUse" and event.get("tool_name") == "AskUserQuestion" and "coordinator" in roles and sid:
+        record_approval(sid, event)
+        return None
     if event.get("hook_event_name") != "PreToolUse" or event.get("tool_name") != "Bash":
         return None
     command = str((event.get("tool_input") or {}).get("command") or "")
-    for role in dict.fromkeys(r for r in (own, session_role) if r in GATE_DENY):
+    for role in (r for r in roles if r in GATE_DENY):
         for pattern, why in GATE_DENY[role]:
             if re.search(pattern, command, re.DOTALL):
-                return {
-                    "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": f"tavla gate: {why}. Give the user the command to run instead."}
-                }
+                return gate_deny(f"{why}. Give the user the command to run instead")
+    if "coordinator" in roles:
+        approved = load_approvals(sid)
+        for need in write_targets(command, str(event.get("cwd") or "")):
+            if not need:
+                return gate_deny("cannot tell which repository this command writes to; name it with --repo or run it in the repository's checkout")
+            if need not in approved and not (need == "*" and approved):
+                scope = "any repository" if need == "*" else need
+                return gate_deny(
+                    f"no approved step covers {scope}. Ask the user with AskUserQuestion: put 'Repos: {'owner/repo' if need == '*' else need}' in the question "
+                    "and an option whose label starts with 'Approve'; or give the user the command to run instead"
+                )
     return None
+
+
+def gate_deny(reason: str) -> dict:
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": f"tavla gate: {reason}."}}
+
+
+# A coordinator session writes to GitHub only in a repository the user approved: an AskUserQuestion answer whose label
+# starts with "Approve", to a question naming the repositories on a "Repos:" line. Only the answer the tool returns counts.
+APPROVE_ANSWER = re.compile(r"\s*approve\b", re.IGNORECASE)
+APPROVE_SCOPE = re.compile(r"\brepos?:\s*([\w.-]+/[\w.-]+(?:\s*,\s*[\w.-]+/[\w.-]+)*)", re.IGNORECASE)
+
+
+def load_approvals(sid: str) -> set[str]:
+    try:
+        return set(json.loads((CONFIG / "approvals" / f"{sid}.json").read_text()).get("repos") or [])
+    except FileNotFoundError, ValueError, AttributeError:
+        return set()
+
+
+def record_approval(sid: str, event: dict) -> None:
+    response = event.get("tool_response")
+    answers = response.get("answers") if isinstance(response, dict) else None
+    if not isinstance(answers, dict):
+        return
+    repos = set()
+    for q in (event.get("tool_input") or {}).get("questions") or []:
+        text = str(q.get("question") or "") if isinstance(q, dict) else ""
+        if APPROVE_ANSWER.match(str(answers.get(text) or "")):
+            for m in APPROVE_SCOPE.finditer(text):
+                repos |= {r.strip().lower() for r in m.group(1).split(",")}
+    if repos - (approved := load_approvals(sid)):
+        path = CONFIG / "approvals" / f"{sid}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"repos": sorted(approved | repos)}, indent=2) + "\n")
+
+
+def repo_of(where: str, remote: str = "origin") -> str:
+    """owner/repo of a GitHub remote, given as a URL or by name in the checkout at `where`; "" when it can't be told."""
+    url = remote
+    if not re.search(r"github\.com[:/]", remote):
+        try:
+            url = run(["git", "-C", where, "remote", "get-url", remote], timeout=5).strip()
+        except RuntimeError, OSError, subprocess.TimeoutExpired:
+            return ""
+    m = re.search(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", url)
+    return f"{m[1]}/{m[2]}".lower() if m else ""
+
+
+def write_targets(command: str, cwd: str) -> list[str]:
+    """The repositories each GitHub write in a shell command goes to: owner/repo, "*" for a write no repository scopes
+    (a GraphQL mutation), "" when it can't be told. A `cd` earlier in the command moves where the next part runs."""
+    targets = []
+    for part in re.split(r"&&|\|\||;|\n", command):
+        if m := re.match(r"\s*cd\s+(['\"]?)([^'\"\s]+)\1\s*$", part):
+            cwd = str(Path(cwd or ".", os.path.expanduser(m[2])))
+        elif m := re.search(GIT_PUSH, part):
+            where = re.search(r"-C\s+(['\"]?)([^'\"\s]+)\1", m[1])
+            remote = next((t for t in m[2].split() if not t.startswith("-")), "origin")
+            targets.append(repo_of(str(Path(cwd or ".", os.path.expanduser(where[2]))) if where else cwd or ".", remote))
+        elif re.search(GH_WRITE, part) or any(re.search(p, part, re.DOTALL) for p in GH_API_WRITE):
+            flag = re.search(r"(?:-R|--repo)[\s=]+['\"]?([\w.-]+/[\w.-]+)", part)
+            path = re.search(r"\brepos/([\w.-]+/[\w.-]+?)(?=[/\s'\"?]|$)", part)
+            if named := flag or path:
+                targets.append(named[1].lower())
+            elif re.search(r"\bgh\s+api\b", part):
+                targets.append("*")
+            else:
+                targets.append(repo_of(cwd or "."))
+    return targets
 
 
 def own_session() -> dict:

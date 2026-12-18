@@ -2877,14 +2877,85 @@ def test_gate_holds_every_agent_in_a_gated_session_to_its_role():
     assert not (core.CONFIG / "roles" / "s-3").exists()
 
 
-def test_gate_lets_a_coordinator_session_push_and_open_prs_but_not_merge():
+def ask(question, answer, session_id="s-1", response=True):
+    event = {"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "session_id": session_id, "agent_type": "", "tool_input": {"questions": [{"question": question}]}}
+    if response:
+        event["tool_response"] = {"questions": [{"question": question}], "answers": {question: answer}}
+    else:
+        event["tool_input"]["answers"] = {question: answer}
+    return core.gate(event)
+
+
+@pytest.fixture
+def origins(monkeypatch):
+    """The GitHub remote of each made-up checkout, as `git remote get-url` answers it."""
+    remotes = {"/w/infra": "git@github.com:acme/infra.git", "/w/web": "https://github.com/acme/web"}
+
+    def fake(argv, timeout=60, cwd=None):
+        if argv[:2] == ["git", "-C"] and argv[3:5] == ["remote", "get-url"] and argv[2] in remotes:
+            return remotes[argv[2]] + "\n"
+        raise RuntimeError(f"not a git repository: {argv[2]}")
+
+    monkeypatch.setattr(core, "run", fake)
+
+
+def test_gate_lets_a_coordinator_session_push_and_open_prs_but_not_merge(origins):
     core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
+    ask("Approve the plan? Repos: acme/infra", "Approve plan")
     for command in ("git push -u origin fix-retry", "gh pr create --draft --title x --body y", "gh issue comment 9 --body done"):
-        assert core.gate(bash(command, "tavla:issue-worker", agent_id="a1")) is None, command
+        assert core.gate({**bash(command, "tavla:issue-worker", agent_id="a1"), "cwd": "/w/infra"}) is None, command
     for command in ("gh pr merge 412 --squash", "gh pr ready 412", "gh pr review 412 --approve", "gh api -X PUT repos/acme/infra/pulls/412/merge"):
         assert denied(bash(command, "tavla:issue-worker", agent_id="a1")), command
     # Its review of its own diff runs as the review agent, which is held to both roles.
     assert denied(bash("git push", "tavla:pr-review-lens", agent_id="a2"))
+
+
+def test_gate_keeps_a_coordinator_from_writing_to_github_before_the_user_approves(origins):
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
+    writes = ("git push -u origin fix-retry", "cd /w/infra && gh pr create --draft --title x", "gh issue comment 9 --repo acme/infra --body hi")
+    for command in writes:
+        assert denied({**bash(command, "tavla:issue-worker", agent_id="a1"), "cwd": "/w/infra"}), command
+    # Reading, committing and local tavla calls need no approval.
+    for command in ("gh pr view 412", "git commit -m wip", "git log --grep push", "tavla status --self 'plan: waiting'"):
+        assert core.gate({**bash(command, "tavla:issue-coordinator"), "cwd": "/w/infra"}) is None, command
+    # A question the user did not answer with Approve, or that names no repository, approves nothing.
+    ask("Approve the plan? Repos: acme/infra", "Change step 2")
+    ask("Approve the plan?", "Approve")
+    assert not (core.CONFIG / "approvals" / "s-1.json").exists()
+    # Answers the agent wrote into its own tool input are not the user's.
+    ask("Approve the plan? Repos: acme/infra", "Approve", response=False)
+    assert not (core.CONFIG / "approvals" / "s-1.json").exists()
+    ask("Implementation plan, 2 steps.\nRepos: acme/infra, acme/Web\nApprove?", "Approve (Recommended)")
+    assert json.loads((core.CONFIG / "approvals" / "s-1.json").read_text()) == {"repos": ["acme/infra", "acme/web"]}
+    for command in writes:
+        assert core.gate({**bash(command, "tavla:issue-worker", agent_id="a1"), "cwd": "/w/infra"}) is None, command
+
+
+def test_gate_holds_a_coordinator_to_the_repositories_approved(origins):
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
+    ask("Repos: acme/infra — approve?", "Approve")
+    for command, cwd in (
+        ("git -C /w/web push", "/w/infra"),
+        ("git push", "/w/web"),
+        ("cd /w/web && git push origin HEAD", "/w/infra"),
+        ("git push git@github.com:acme/other.git HEAD", "/w/infra"),
+        ("gh pr create -R acme/other --draft", "/w/infra"),
+        ("gh api -X POST repos/acme/other/issues/9/comments -f body=hi", "/w/infra"),
+        ("git push && cd /w/web && git push", "/w/infra"),
+        ("git push", "/not/a/checkout"),
+    ):
+        assert denied({**bash(command, "tavla:issue-worker", agent_id="a1"), "cwd": cwd}), command
+    for command, cwd in (
+        ("git -C /w/infra push -u origin fix", "/w/web"),
+        ("gh api repos/acme/infra/issues/9/comments -f body=hi", "/w/web"),
+        ("gh api graphql -f query='mutation { addSubIssue(input: {}) { clientMutationId } }'", "/w/web"),
+    ):
+        assert core.gate({**bash(command, "tavla:issue-worker", agent_id="a1"), "cwd": cwd}) is None, command
+    # Another session's approvals don't count, nor does a plain session's answer.
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-2", "agent_type": "tavla:issue-coordinator"})
+    assert denied({**bash("git push", "tavla:issue-coordinator", session_id="s-2"), "cwd": "/w/infra"})
+    ask("Repos: acme/infra — approve?", "Approve", session_id="s-3")
+    assert not (core.CONFIG / "approvals" / "s-3.json").exists()
 
 
 def test_gate_counts_the_agents_named_in_the_config_file(monkeypatch):
