@@ -114,6 +114,8 @@ STATUS_FIELDS: dict[str, dict] = {}
 # Not-started statuses share the Todo column; a card keeps its own status for display.
 # Statuses a new session may move to In Progress.
 NOT_STARTED = ("Todo", "Backlog")
+# An issue's own status, used when no configured project gives one, is placed by its category.
+ISSUE_STATUS_COLUMN = {"backlog": "backlog", "planned": "todo", "started": "progress"}
 STATUS_BUCKET = {"none": "todo", "backlog": "todo", "todo": "todo", "progress": "progress", "blocked": "blocked", "done": "done"}
 SESSION_COLUMNS = [("active", "Active"), ("idle", "Idle"), ("backlog", "No session")]
 # Sessions that need you and working ones share Active; needs-you cards sort first and keep their chip.
@@ -800,9 +802,9 @@ def resolve_refs(refs: list[Ref], errors: list[str], force: bool = False, offlin
     uniq = list({key_of(r): r for r in refs}.values())
 
     def outdated(entry: dict) -> bool:
-        """Cached before the parent issue was fetched: asked again at once, whatever its age."""
+        """Cached before the parent issue or the issue's own status was fetched: asked again at once, whatever its age."""
         info = entry.get("info") or {}
-        return any("parent" not in i for i in ([info] if info.get("kind") == "Issue" else info.get("closes") or []))
+        return any("parent" not in i or "issueStatus" not in i for i in ([info] if info.get("kind") == "Issue" else info.get("closes") or []))
 
     stale = [] if offline else [r for r in uniq if force or now - cache.get(key_of(r), {}).get("at", 0) >= META_TTL_S or outdated(cache[key_of(r)])]
     fetched = _fetch_refs(stale, errors)
@@ -822,7 +824,7 @@ def _fetch_refs(uniq: list[Ref], errors: list[str]) -> dict[str, dict]:
     fields = (
         "number title body url state updatedAt repository { nameWithOwner }"
         " labels(first: 6) { nodes { name color } } subIssuesSummary { total completed }"
-        " assignees(first: 3) { nodes { login } }"
+        " assignees(first: 3) { nodes { login } } status { name category { key } }"
         f" parent {{ {parent_fields} }}"
         f" closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {{ nodes {{ {pr_fields} }} }}"
     )
@@ -840,6 +842,11 @@ def _fetch_refs(uniq: list[Ref], errors: list[str]) -> dict[str, dict]:
         key = f"{n['repository']['nameWithOwner']}#{n['number']}".lower()
         return {"key": key, "title": n["title"], "url": n["url"], "isOpen": n["state"] == "OPEN", "subIssues": sub_issues(n)}
 
+    def to_status(n: dict | None) -> dict | None:
+        if not n or not n.get("name"):
+            return None
+        return {"name": n["name"], "category": (n.get("category") or {}).get("key") or ""}
+
     def to_issue(n: dict) -> dict:
         return {
             "kind": "Issue",
@@ -852,6 +859,7 @@ def _fetch_refs(uniq: list[Ref], errors: list[str]) -> dict[str, dict]:
             "labels": [{"name": lb["name"], "color": lb["color"]} for lb in (n.get("labels") or {}).get("nodes") or []],
             "subIssues": sub_issues(n),
             "parent": to_parent(n.get("parent")),
+            "issueStatus": to_status(n.get("status")),
             "assignees": [a["login"] for a in (n.get("assignees") or {}).get("nodes") or []],
             "prs": [to_pr(p) for p in (n.get("closedByPullRequestsReferences") or {}).get("nodes") or []],
         }
@@ -864,7 +872,10 @@ def _fetch_refs(uniq: list[Ref], errors: list[str]) -> dict[str, dict]:
             for j, (o, r, n) in enumerate(chunk)
         )
         try:
-            data = graphql(f"query {{ {body} }}").get("data") or {}
+            answer = graphql(f"query {{ {body} }}")
+            data = answer.get("data") or {}
+            if answer.get("errors") and not data:  # a query GitHub rejects whole; a missing alias still leaves data
+                raise RuntimeError(answer["errors"][0].get("message") or "no answer")
         except RateLimited:
             raise
         except Exception as err:  # noqa: BLE001
@@ -1085,14 +1096,19 @@ def _build_board(force: bool, offline: bool) -> dict:
         ss = coordinator_first([s for s in sessions if key in s["issues"]])
         kinds = {s["kind"] for s in ss}
         session_column = "needs" if "needs" in kinds else "working" if "working" in kinds else "idle" if ss else "backlog"
+        m = meta.get(key, {})
         status = status_of.get(key, "")
         status_column = status_column_of(status, iss["isOpen"])
+        # On no configured project with a status, the issue's own status places it.
+        native = None if status or not iss["isOpen"] else m.get("issueStatus")
+        if native:
+            status = native["name"]
+            status_column = ISSUE_STATUS_COLUMN.get(native["category"]) or status_column_of(status, True)
         last_touch = max((s["updatedAt"] for s in ss), default=0)
         if session_column == "backlog" and not iss["isMine"]:
             continue
         # A finished issue stays on the board only while a session on it is live or recent; after that a search still finds it.
         search_only = status_column == "done" and session_column in ("idle", "backlog") and last_touch < recent
-        m = meta.get(key, {})
         prs = {p["key"]: p for p in [*m.get("prs", []), *(p for s in ss for p in s["prs"])]}
         cards.append(
             {
@@ -1103,6 +1119,7 @@ def _build_board(force: bool, offline: bool) -> dict:
                 "status": status if iss["isOpen"] else "Closed",
                 "statusColumn": status_column,
                 "statusItem": status_item.get(key) or unset_item.get(key),
+                "statusFromIssue": bool(native),
                 "sessionColumn": session_column,
                 "searchOnly": search_only,
                 "updatedAt": max(iss["updatedAt"], last_touch),
@@ -1436,11 +1453,16 @@ def set_status(card: dict, name: str) -> str:
     return option["name"]
 
 
+def startable(card: dict) -> bool:
+    """A card whose project status is Todo or Backlog, on a project item a session start can move to In Progress."""
+    return card.get("status") in NOT_STARTED and bool(card.get("statusItem")) and not card.get("statusFromIssue")
+
+
 def start_progress(card: dict) -> bool:
     """Move a card whose status is Todo or Backlog to In Progress, on the project its status came from.
 
-    False when there is nothing to move: another status, or no project item recorded for it."""
-    if card.get("status") not in NOT_STARTED or not card.get("statusItem"):
+    False when there is nothing to move: another status, a status from the issue itself, or no project item recorded for it."""
+    if not startable(card):
         return False
     set_status(card, "In Progress")
     return True

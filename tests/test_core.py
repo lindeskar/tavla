@@ -89,6 +89,9 @@ def parent_node(repo, number, title, total=0, completed=0):
     }
 
 
+# Issues' own statuses (GitHub's native issue status), by key; most issues have none.
+ISSUE_STATUS: dict[str, dict] = {}
+
 # The flaky deploy belongs to an epic that has no card; the personal todo is a sub-issue of another card.
 PARENTS = {"acme/infra#7": parent_node("acme/platform", 2, "Reliable rollouts", 4, 1), "acme/infra#11": parent_node("acme/infra", 9, "Assigned but untouched", 1, 0)}
 
@@ -138,6 +141,7 @@ def fake_graphql(query, variables=None):
                 "subIssuesSummary": {"total": 3 if rich else 0, "completed": 1 if rich else 0},
                 "assignees": {"nodes": []},
                 "parent": PARENTS.get(f"{r}#{n}"),
+                "status": ISSUE_STATUS.get(f"{r}#{n}"),
                 "closedByPullRequestsReferences": {"nodes": [{"number": 50, "state": "OPEN", "url": f"https://github.com/{r}/pull/50", "repository": {"nameWithOwner": r}}] if rich else []},
             }  # fmt: skip
 
@@ -376,6 +380,95 @@ def test_groups_by_issue_status_with_session_badges():
     cards = {c["key"]: c for c in core.build_board()["cards"]}
     assert cards["acme/infra#7"]["statusColumn"] == "blocked"  # its own status survives the merge
     assert "## Unlinked sessions (1)\n- cccc3333" in text
+
+
+def native_status(name, category):
+    return {"name": name, "category": {"key": category}}
+
+
+def test_issue_on_no_project_is_placed_by_its_own_status(monkeypatch):
+    monkeypatch.setitem(ISSUE_STATUS, "acme/infra#9", native_status("In progress", "started"))
+    cards = {c["key"]: c for c in core.build_board()["cards"]}
+    assert (cards["acme/infra#9"]["status"], cards["acme/infra#9"]["statusColumn"]) == ("In progress", "progress")
+    assert "## In Progress (1)\n- acme/infra#9 Assigned but untouched" in core.summary(core.build_board(), "status")
+
+
+def test_tui_issue_on_no_project_with_its_own_in_progress_status_shows_under_in_progress(monkeypatch):
+    from tavla import tui
+
+    monkeypatch.setitem(ISSUE_STATUS, "acme/infra#9", native_status("In progress", "started"))
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert [it.card["key"] for it in app.query_one("#col-progress").children] == ["acme/infra#9"]
+            assert str(app.query_one("#count-progress").render()) == "1"
+            await pilot.press("g")  # by session state the card names its status
+            await pilot.pause()
+            card = next(it for it in app.query(tui.CardItem) if it.card["key"] == "acme/infra#9")
+            assert "In progress" in str(card.query_one(".card-meta", tui.Label).render())
+
+    asyncio.run(scenario())
+
+
+def test_project_status_wins_over_the_issue_own_status(monkeypatch):
+    monkeypatch.setitem(ISSUE_STATUS, "acme/infra#7", native_status("In progress", "started"))
+    card = next(c for c in core.build_board()["cards"] if c["key"] == "acme/infra#7")
+    assert (card["status"], card["statusColumn"], card["statusFromIssue"]) == ("Blocked", "blocked", False)
+
+
+def test_issue_with_no_status_anywhere_stays_in_todo():
+    card = next(c for c in core.build_board()["cards"] if c["key"] == "acme/infra#9")
+    assert (card["status"], card["statusColumn"]) == ("", "none")
+    assert core.STATUS_BUCKET[card["statusColumn"]] == "todo"
+
+
+def test_issue_own_todo_status_is_not_moved_to_in_progress_on_a_project(monkeypatch):
+    # On a project without a status there, a session start must not write the project's status from the issue's own one.
+    monkeypatch.setitem(PROJECTS, "me", [item("acme/infra", 23, "Untriaged", None)])
+    monkeypatch.setitem(ISSUE_STATUS, "acme/infra#23", native_status("Todo", "planned"))
+    card = next(c for c in core.build_board()["cards"] if c["key"] == "acme/infra#23")
+    assert (card["status"], card["statusColumn"], card["statusItem"]) == ("Todo", "todo", {"project": "me/1", "itemId": "PVTI_23"})
+    assert core.start_progress(card) is False and STATUS_SETS == []
+
+
+def test_metadata_cached_before_issue_status_is_fetched_again(monkeypatch):
+    core.build_board()
+    cache_file = core.CONFIG / "meta-cache.json"
+    cache = json.loads(cache_file.read_text())
+    for entry in cache.values():
+        for i in [entry["info"]] if (entry.get("info") or {}).get("kind") == "Issue" else (entry.get("info") or {}).get("closes") or []:
+            i.pop("issueStatus")
+    cache_file.write_text(json.dumps(cache))
+    monkeypatch.setitem(ISSUE_STATUS, "acme/infra#9", native_status("Backlog", "backlog"))
+    GRAPHQL_CALLS.clear()
+    card = next(c for c in core.build_board()["cards"] if c["key"] == "acme/infra#9")
+    assert "refs" in GRAPHQL_CALLS and (card["status"], card["statusColumn"]) == ("Backlog", "backlog")
+
+
+def test_metadata_query_github_rejects_is_reported_and_cached_metadata_kept(monkeypatch):
+    core.build_board()
+    rejected = {"errors": [{"type": "undefinedField", "message": "Field 'status' doesn't exist on type 'Issue'"}]}
+
+    def refs_rejected(query, variables=None):
+        return rejected if "issueOrPullRequest" in query else fake_graphql(query, variables)
+
+    monkeypatch.setattr(core, "graphql", refs_rejected)
+    board = core.build_board(force=True)
+    assert "graphql: Field 'status' doesn't exist on type 'Issue'" in board["errors"]
+    assert next(c for c in board["cards"] if c["key"] == "acme/infra#7")["labels"] == [{"name": "bug [p1]", "color": "d73a4a"}]
+
+    def one_missing(query, variables=None):
+        answer = fake_graphql(query, variables)
+        if "issueOrPullRequest" in query:
+            answer["data"]["r0"] = None
+            answer["errors"] = [{"type": "NOT_FOUND", "path": ["r0"], "message": "Could not resolve to a Repository."}]
+        return answer
+
+    monkeypatch.setattr(core, "graphql", one_missing)
+    assert not any(e.startswith("graphql:") for e in core.build_board(force=True)["errors"])  # the other aliases answered
 
 
 def test_cards_carry_prs_labels_and_sub_issues():
