@@ -3042,7 +3042,7 @@ def test_load_config_reads_review_cleanup_keys():
             core.load_config()
 
 
-def started_review(monkeypatch, job_state="idle"):
+def started_review(monkeypatch, job_state="idle", **job):
     """auto_review on and a review session dispatch started on PR 51 (dddd4444, with its job file); returns the ids `claude rm` was run on."""
     removed = []
 
@@ -3050,7 +3050,7 @@ def started_review(monkeypatch, job_state="idle"):
         if argv[:2] == ["claude", "rm"]:
             removed.append(argv[2])
             return f"removed {argv[2]}\n"
-        return fake_run(argv)
+        return fake_run(argv, timeout, cwd)
 
     monkeypatch.setattr(core, "run", run)
     monkeypatch.setattr(core, "AUTO_REVIEW", True)
@@ -3058,9 +3058,15 @@ def started_review(monkeypatch, job_state="idle"):
     core.dispatch(dispatch_board(reviews=[50]))
     assert [e["id"] for e in core.dispatch(dispatch_board(reviews=[50, 51]))] == ["dddd4444"]
     if job_state is not None:
-        (core.JOBS / "dddd4444").mkdir()
-        (core.JOBS / "dddd4444" / "state.json").write_text(json.dumps({"name": "review infra#51 PR 51", "state": job_state, "updatedAt": NOW}))
+        write_job("dddd4444", state=job_state, **job)
     return removed
+
+
+def write_job(sid, **fields):
+    """A job file as Claude Code writes one for a review session dispatch started on PR 51; fields override it."""
+    (core.JOBS / sid).mkdir(exist_ok=True)
+    st = {"name": "review infra#51 PR 51", "intent": "/code-review https://github.com/acme/infra/pull/51", "state": "idle", "updatedAt": NOW, **fields}
+    (core.JOBS / sid / "state.json").write_text(json.dumps(st))
 
 
 def later(monkeypatch, hours):
@@ -3069,38 +3075,94 @@ def later(monkeypatch, hours):
     monkeypatch.setattr(core, "now_ms", lambda: t)
 
 
+def every_five_minutes(monkeypatch, runs, board=lambda: dispatch_board(reviews=[50])):
+    """Dispatch runs 5 minutes apart, as the app or a timer makes them; returns what they did. 288 runs make a day."""
+    done = []
+    for _ in range(runs):
+        later(monkeypatch, 1 / 12)
+        done += core.dispatch(board())
+    return done
+
+
 def recorded():
     return json.loads((core.CONFIG / "dispatch.json").read_text())["sessions"]
 
 
-def test_dispatch_deletes_a_review_session_it_started_a_day_after_its_pr_left_the_search(monkeypatch):
+def test_dispatch_deletes_a_review_session_it_started_after_a_day_of_runs_with_its_pr_out_of_the_search(monkeypatch):
     removed = started_review(monkeypatch)
-    assert recorded()["dddd4444"] == {"key": "acme/infra#51", "query": "review-requested:@me", "startedAt": recorded()["dddd4444"]["startedAt"], "leftAt": None}
+    rec = recorded()["dddd4444"]
+    assert rec == {"key": "acme/infra#51", "url": "https://github.com/acme/infra/pull/51", "query": "review-requested:@me", "startedAt": rec["startedAt"], "leftAt": None}
     assert core.dispatch(dispatch_board(reviews=[50])) == [] and recorded()["dddd4444"]["leftAt"]  # gone: the wait starts
-    later(monkeypatch, 24)
-    done = core.dispatch(dispatch_board(reviews=[50]))
+    assert every_five_minutes(monkeypatch, 287) == []
+    done = every_five_minutes(monkeypatch, 1)
     assert done == [{"kind": "delete", "key": "acme/infra#51", "title": "", "id": "dddd4444"}] and removed == ["dddd4444"]
     assert core.dispatch_text(done) == "Deleted dddd4444: review session on acme/infra#51"
     assert recorded() == {} and "dddd4444" not in core.load_links()
+
+
+def test_dispatch_deletes_while_holding_the_dispatch_lock_without_waiting_on_itself(monkeypatch):
+    import threading
+
+    started_review(monkeypatch)
+    core.dispatch(dispatch_board(reviews=[50]))
+    every_five_minutes(monkeypatch, 287)
+    later(monkeypatch, 1 / 12)
+    done = []
+    worker = threading.Thread(target=lambda: done.extend(core.dispatch(dispatch_board(reviews=[50]))), daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive() and [e["id"] for e in done] == ["dddd4444"]
 
 
 def test_dispatch_does_not_delete_a_review_session_before_the_grace_period(monkeypatch):
     removed = started_review(monkeypatch)
     monkeypatch.setattr(core, "REVIEW_CLEANUP_HOURS", 2)
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 1.9)
+    assert every_five_minutes(monkeypatch, 23) == [] and removed == []
+    assert [e["id"] for e in every_five_minutes(monkeypatch, 1)] == ["dddd4444"] and removed == ["dddd4444"]
+
+
+def test_dispatch_restarts_the_wait_after_a_gap_between_runs(monkeypatch):
+    removed = started_review(monkeypatch)
+    core.dispatch(dispatch_board(reviews=[50]))
+    later(monkeypatch, 24)  # asleep or closed: the PR may have come back and gone again unseen
     assert core.dispatch(dispatch_board(reviews=[50])) == [] and removed == []
-    later(monkeypatch, 0.1)
-    assert [e["id"] for e in core.dispatch(dispatch_board(reviews=[50]))] == ["dddd4444"] and removed == ["dddd4444"]
+    assert recorded()["dddd4444"]["leftAt"] == recorded()["dddd4444"]["checkedAt"] == core.now_ms()
+    assert every_five_minutes(monkeypatch, 287) == []
+    assert [e["id"] for e in every_five_minutes(monkeypatch, 1)] == ["dddd4444"]
 
 
 def test_dispatch_never_deletes_a_review_session_started_by_hand(monkeypatch):
     removed = started_review(monkeypatch)
     core.link_review("cccc3333", "acme/infra#60")  # a job and a review link, but no record
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 48)
-    assert [e["id"] for e in core.dispatch(dispatch_board(reviews=[50]))] == ["dddd4444"]
+    assert [e["id"] for e in every_five_minutes(monkeypatch, 300)] == ["dddd4444"]
     assert removed == ["dddd4444"] and "cccc3333" in core.load_links()
+
+
+def test_dispatch_does_not_delete_a_recorded_session_whose_prompt_lacks_the_pr_url(monkeypatch):
+    removed = started_review(monkeypatch, intent="/code-review https://github.com/acme/infra/pull/5")
+    core.dispatch(dispatch_board(reviews=[50]))
+    assert every_five_minutes(monkeypatch, 300) == [] and removed == [] and "dddd4444" in recorded()
+    write_job("dddd4444", intent=None)
+    assert every_five_minutes(monkeypatch, 1) == [] and removed == []
+
+
+def test_dispatch_does_not_delete_a_recorded_session_whose_name_is_not_a_review(monkeypatch):
+    removed = started_review(monkeypatch, name="fix flaky deploy")
+    core.dispatch(dispatch_board(reviews=[50]))
+    assert every_five_minutes(monkeypatch, 300) == [] and removed == []
+    write_job("dddd4444", name=None)
+    assert every_five_minutes(monkeypatch, 1) == [] and removed == []
+
+
+def test_dispatch_keeps_and_never_deletes_a_record_written_without_the_pr_url(monkeypatch):
+    removed = started_review(monkeypatch)
+    state = json.loads((core.CONFIG / "dispatch.json").read_text())
+    del state["sessions"]["dddd4444"]["url"]
+    (core.CONFIG / "dispatch.json").write_text(json.dumps(state))
+    core.dispatch(dispatch_board(reviews=[50]))
+    assert every_five_minutes(monkeypatch, 300) == [] and removed == [] and "url" not in recorded()["dddd4444"]
 
 
 def test_dispatch_never_deletes_a_coordinator_session(monkeypatch):
@@ -3108,12 +3170,9 @@ def test_dispatch_never_deletes_a_coordinator_session(monkeypatch):
     monkeypatch.setattr(core, "AUTO_COORDINATE", True)
     monkeypatch.setattr(core, "COORDINATOR_AGENT", "tavla:issue-coordinator")
     core.dispatch(dispatch_board(reviews=[50]))  # the review's job never showed: its record is dropped
-    core.dispatch(dispatch_board(reviews=[50]))
     assert [e["kind"] for e in core.dispatch(dispatch_board(issues=[3], reviews=[50]))] == ["coordinator"]
-    (core.JOBS / "dddd4444").mkdir()
-    (core.JOBS / "dddd4444" / "state.json").write_text(json.dumps({"state": "idle"}))
-    later(monkeypatch, 48)
-    assert core.dispatch(dispatch_board(issues=[3], reviews=[50])) == [] and core.dispatch(dispatch_board(reviews=[50])) == []
+    write_job("dddd4444", name="coordinator infra#3 Issue 3", intent="https://github.com/acme/infra/issues/3")
+    assert every_five_minutes(monkeypatch, 300, lambda: dispatch_board(issues=[3], reviews=[50])) == []
     assert removed == [] and recorded() == {}
 
 
@@ -3125,9 +3184,7 @@ def test_dispatch_deletes_nothing_from_a_dispatch_json_without_session_records(m
     core.CONFIG.mkdir(parents=True, exist_ok=True)
     (core.CONFIG / "dispatch.json").write_text(json.dumps({"issues": None, "reviews": ["acme/infra#50", "acme/infra#60"]}))
     core.link_review("cccc3333", "acme/infra#60")
-    core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 48)
-    assert core.dispatch(dispatch_board(reviews=[50])) == [] and removed == [] and recorded() == {}
+    assert every_five_minutes(monkeypatch, 300) == [] and removed == [] and recorded() == {}
     (core.CONFIG / "dispatch.json").write_text(json.dumps({"reviews": [], "sessions": {"cccc3333": "acme/infra#60", "../x": {"key": "a", "query": ""}}}))
     assert core.load_dispatch_state()["sessions"] == {}
 
@@ -3140,53 +3197,51 @@ def test_dispatch_neither_stamps_nor_deletes_on_a_stale_or_offline_review_search
     assert core.dispatch({**dispatch_board(reviews=[50]), "isOffline": True}) == []
     assert recorded()["dddd4444"]["leftAt"] is None
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 48)
+    every_five_minutes(monkeypatch, 287)
+    later(monkeypatch, 1)
     (core.CONFIG / "reviews-cache.json").write_text(json.dumps({"at": time.time() - 86_400, "items": []}))
     assert core.dispatch(stale) == [] and core.dispatch({**stale, "isOffline": True}) == [] and removed == []
+    assert core.dispatch(dispatch_board(reviews=[50])) == [] and removed == []  # an hour unwatched: the wait starts again
 
 
 def test_dispatch_counts_a_pr_that_moved_to_approved_as_still_in_the_search(monkeypatch):
     removed = started_review(monkeypatch)
-    board = dispatch_board(reviews=[50, 51])
-    board["reviews"]["approved"] = [board["reviews"]["needs"].pop()]
-    core.dispatch(board)
-    later(monkeypatch, 48)
-    assert core.dispatch(board) == [] and removed == [] and recorded()["dddd4444"]["leftAt"] is None
+
+    def board():
+        b = dispatch_board(reviews=[50, 51])
+        b["reviews"]["approved"] = [b["reviews"]["needs"].pop()]
+        return b
+
+    assert every_five_minutes(monkeypatch, 300, board) == [] and removed == [] and recorded()["dddd4444"]["leftAt"] is None
 
 
 def test_dispatch_starts_the_wait_again_when_the_pr_returns_to_the_search(monkeypatch):
     removed = started_review(monkeypatch)
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 20)
-    core.dispatch(dispatch_board(reviews=[50, 51]))
+    every_five_minutes(monkeypatch, 240)
+    every_five_minutes(monkeypatch, 1, lambda: dispatch_board(reviews=[50, 51]))
     assert recorded()["dddd4444"]["leftAt"] is None
-    later(monkeypatch, 20)
-    core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 20)
-    assert core.dispatch(dispatch_board(reviews=[50])) == [] and removed == []
-    later(monkeypatch, 4)
-    assert [e["id"] for e in core.dispatch(dispatch_board(reviews=[50]))] == ["dddd4444"]
+    assert every_five_minutes(monkeypatch, 288) == [] and removed == []
+    assert [e["id"] for e in every_five_minutes(monkeypatch, 1)] == ["dddd4444"]
 
 
 def test_dispatch_starts_the_wait_again_when_review_query_changes(monkeypatch):
     removed = started_review(monkeypatch)
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 48)
+    every_five_minutes(monkeypatch, 287)
     monkeypatch.setattr(core, "REVIEW_QUERY", "review-requested:@me -author:octocat")
-    assert core.dispatch(dispatch_board(reviews=[50])) == [] and removed == []
+    assert every_five_minutes(monkeypatch, 1) == [] and removed == []
     assert recorded()["dddd4444"]["query"] == "review-requested:@me -author:octocat" and recorded()["dddd4444"]["leftAt"] is None
-    core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 24)
-    assert [e["id"] for e in core.dispatch(dispatch_board(reviews=[50]))] == ["dddd4444"]
+    assert every_five_minutes(monkeypatch, 288) == []
+    assert [e["id"] for e in every_five_minutes(monkeypatch, 1)] == ["dddd4444"]
 
 
 def test_dispatch_skips_a_working_review_session_and_deletes_it_once_it_waits(monkeypatch):
     removed = started_review(monkeypatch, job_state="working")
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 48)
-    assert core.dispatch(dispatch_board(reviews=[50])) == [] and removed == []
-    (core.JOBS / "dddd4444" / "state.json").write_text(json.dumps({"state": "blocked"}))  # needs you
-    assert [e["id"] for e in core.dispatch(dispatch_board(reviews=[50]))] == ["dddd4444"] and removed == ["dddd4444"]
+    assert every_five_minutes(monkeypatch, 300) == [] and removed == []
+    write_job("dddd4444", state="blocked")  # needs you
+    assert [e["id"] for e in every_five_minutes(monkeypatch, 1)] == ["dddd4444"] and removed == ["dddd4444"]
 
 
 def test_dispatch_drops_the_record_of_a_review_session_whose_job_is_gone(monkeypatch):
@@ -3200,8 +3255,7 @@ def test_dispatch_does_not_delete_a_review_session_no_longer_linked_to_its_pr(mo
     core.unlink("dddd4444", None)
     core.link("dddd4444", "acme/infra#9")
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 48)
-    assert core.dispatch(dispatch_board(reviews=[50])) == [] and removed == [] and "dddd4444" in recorded()
+    assert every_five_minutes(monkeypatch, 300) == [] and removed == [] and "dddd4444" in recorded()
 
 
 def test_dispatch_reports_a_refused_delete_once(monkeypatch):
@@ -3216,11 +3270,9 @@ def test_dispatch_reports_a_refused_delete_once(monkeypatch):
 
     monkeypatch.setattr(core, "run", refuse)
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 48)
-    done = core.dispatch(dispatch_board(reviews=[50]))
+    done = every_five_minutes(monkeypatch, 300)
     assert core.dispatch_text(done) == "Could not delete dddd4444: review session on acme/infra#51: worktree has unpushed commits"
-    assert core.dispatch(dispatch_board(reviews=[50])) == [] and tries == ["dddd4444"]
-    assert recorded()["dddd4444"]["failed"] is True and core.load_links()["dddd4444"] == ["review:acme/infra#51"]
+    assert tries == ["dddd4444"] and recorded()["dddd4444"]["failed"] is True and core.load_links()["dddd4444"] == ["review:acme/infra#51"]
 
 
 def test_dispatch_dry_run_says_what_it_would_delete_and_changes_nothing(monkeypatch):
@@ -3228,7 +3280,8 @@ def test_dispatch_dry_run_says_what_it_would_delete_and_changes_nothing(monkeypa
     before = (core.CONFIG / "dispatch.json").read_text()
     assert core.dispatch(dispatch_board(reviews=[50]), dry_run=True) == [] and (core.CONFIG / "dispatch.json").read_text() == before  # not stamped
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 48)
+    every_five_minutes(monkeypatch, 287)
+    later(monkeypatch, 1 / 12)
     before = (core.CONFIG / "dispatch.json").read_text()
     done = core.dispatch(dispatch_board(reviews=[50]), dry_run=True)
     assert core.dispatch_text(done, dry_run=True) == "Would delete dddd4444: review session on acme/infra#51"
@@ -3239,17 +3292,17 @@ def test_dispatch_never_deletes_with_review_cleanup_off(monkeypatch):
     removed = started_review(monkeypatch)
     monkeypatch.setattr(core, "REVIEW_CLEANUP", False)
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 48)
-    assert core.dispatch(dispatch_board(reviews=[50])) == [] and removed == [] and "dddd4444" in recorded()
+    assert every_five_minutes(monkeypatch, 300) == [] and removed == [] and "dddd4444" in recorded()
 
 
 def test_dispatch_keeps_the_records_and_deletes_nothing_while_auto_review_is_off(monkeypatch):
     removed = started_review(monkeypatch)
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 48)
     monkeypatch.setattr(core, "AUTO_REVIEW", False)
-    assert core.dispatch(dispatch_board(reviews=[50])) == [] and removed == []
+    assert every_five_minutes(monkeypatch, 300) == [] and removed == []
     assert core.load_dispatch_state()["reviews"] is None and "dddd4444" in recorded()
+    monkeypatch.setattr(core, "AUTO_REVIEW", True)
+    assert every_five_minutes(monkeypatch, 1) == [] and removed == []  # unwatched meanwhile: the wait starts again
 
 
 def test_dispatch_counts_deletions_toward_dispatch_max(monkeypatch):
@@ -3257,9 +3310,36 @@ def test_dispatch_counts_deletions_toward_dispatch_max(monkeypatch):
     monkeypatch.setattr(core, "DISPATCH_MAX", 1)
     monkeypatch.setattr(core, "new_review_session", lambda card, custom="": "ffff7777")  # fake claude --bg gives every session the same id
     core.dispatch(dispatch_board(reviews=[50]))
-    later(monkeypatch, 48)
-    assert [e["kind"] for e in core.dispatch(dispatch_board(reviews=[50, 52]))] == ["review"] and removed == []
-    assert [e["kind"] for e in core.dispatch(dispatch_board(reviews=[50, 52]))] == ["delete"] and removed == ["dddd4444"]
+    every_five_minutes(monkeypatch, 287)
+    board = lambda: dispatch_board(reviews=[50, 52])
+    assert [e["kind"] for e in every_five_minutes(monkeypatch, 1, board)] == ["review"] and removed == []
+    assert [e["kind"] for e in every_five_minutes(monkeypatch, 1, board)] == ["delete"] and removed == ["dddd4444"]
+
+
+def test_rm_by_hand_drops_the_dispatch_record_of_that_session_only(monkeypatch, capsys):
+    started_review(monkeypatch)
+    state = json.loads((core.CONFIG / "dispatch.json").read_text())
+    state["sessions"]["eeee6666"] = {"key": "acme/infra#52", "query": "review-requested:@me", "leftAt": None}
+    (core.CONFIG / "dispatch.json").write_text(json.dumps(state))
+    assert core.main(["rm", "dddd4444"]) == 0
+    assert list(recorded()) == ["eeee6666"]
+    (core.CONFIG / "dispatch.json").write_text("{not json")
+    core.delete_session("cccc3333")  # a bad dispatch.json is left as it is
+    assert (core.CONFIG / "dispatch.json").read_text() == "{not json"
+
+
+def test_resume_drops_the_dispatch_record_so_cleanup_leaves_the_resumed_session(monkeypatch):
+    removed = started_review(monkeypatch)
+    history = {"dddd4444": {"id": "dddd4444", "sessionId": "dddd4444-0000", "name": "review infra#51 PR 51", "cwd": "", "issues": ["review:acme/infra#51"]}}
+    core.save_history(history)
+    for f in (core.JOBS / "dddd4444").iterdir():
+        f.unlink()
+    (core.JOBS / "dddd4444").rmdir()  # deleted with claude rm, outside Tavla
+    assert core.resume_session("dddd4444")["id"] == "dddd4444"
+    assert "dddd4444" not in recorded() and core.load_links()["dddd4444"] == ["review:acme/infra#51"]
+    write_job("dddd4444")
+    core.dispatch(dispatch_board(reviews=[50]))
+    assert every_five_minutes(monkeypatch, 300) == [] and removed == []
 
 
 def test_tui_shows_dispatch_deletions_as_a_toast_without_a_desktop_notification(monkeypatch):

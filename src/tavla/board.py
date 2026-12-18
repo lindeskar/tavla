@@ -63,6 +63,9 @@ PROJECT_TTL_S = 300
 ASSIGNED_TTL_S = 300  # open issues assigned to me
 META_TTL_S = 600  # issue/PR metadata: labels, sub-issues, linked PRs, open state
 REVIEWS_TTL_S = 120  # the review search
+# Longer than this between two cleanup looks at a review session (asleep, app closed, cleanup off) and the PR may have come
+# back unseen: its wait starts again. Twice cache_is_current's window, so a timer every 5 minutes still counts as watching.
+CLEANUP_GAP_S = 2 * (2 * REVIEWS_TTL_S + 60)
 CLOSED_TTL_S = 900  # recently closed issues, which only a search shows
 CLOSED_DAYS = 30
 REVIEW_SEARCH_QUERY = """
@@ -1436,6 +1439,7 @@ def resume_session(needle: str) -> dict:
         raise RuntimeError(f"no session id in: {out.strip()}")
     for key in rec["issues"]:
         link(m[0], key)
+    forget_dispatched(m[0])  # a resumed session is yours: dispatch's cleanup must not delete it under the same id
     return {**rec, "id": m[0], "cwd": str(cwd)}
 
 
@@ -1444,8 +1448,9 @@ def stop_session(session_id: str) -> str:
     return run(["claude", "stop", session_id], timeout=30).strip()
 
 
-def delete_session(session_id: str) -> str:
-    """Delete a background session and its worktree, and drop its manual links.
+def delete_session(session_id: str, forget: bool = True) -> str:
+    """Delete a background session and its worktree, and drop its manual links and, unless forget is False (dispatch's own
+    cleanup, which holds the dispatch lock), its dispatch record.
 
     A session no board build has recorded yet (one deleting itself) is recorded first from its job
     file and manual links, so its card still lists it for resuming.
@@ -1460,6 +1465,8 @@ def delete_session(session_id: str) -> str:
             history[session_id] = history_record({"id": session_id, "sessionId": st.get("sessionId"), "name": st.get("name"), "cwd": st.get("cwd"), "issues": links[session_id], "updatedAt": when})
             save_history(history)
     unlink(session_id, None)  # before the delete: a session deleting itself does not outlive `claude rm`
+    if forget:
+        forget_dispatched(session_id)
     try:
         return run(["claude", "rm", session_id], timeout=60).strip()
     except Exception:
@@ -1508,8 +1515,8 @@ def cache_is_current(name: str, ttl: float) -> bool:
 
 def load_dispatch_state() -> dict:
     """dispatch.json: per kind, the keys dispatch has already seen; None until the kind's first run, which only records what is there.
-    sessions: the review sessions dispatch started, by id, as {"key", "query", "startedAt", "leftAt"} (and "failed" once claude rm
-    refused); a record that does not read as one is left out, so cleanup never deletes a session it did not start."""
+    sessions: the review sessions dispatch started, by id, as {"key", "url", "query", "startedAt", "leftAt", "checkedAt"} (and "failed"
+    once claude rm refused); a record that does not read as one is left out, so cleanup never deletes a session it did not start."""
     try:
         state = json.loads((CONFIG / "dispatch.json").read_text())
     except FileNotFoundError, json.JSONDecodeError:
@@ -1524,17 +1531,34 @@ def load_dispatch_state() -> dict:
         and isinstance(r, dict)
         and isinstance(r.get("key"), str)
         and isinstance(r.get("query"), str)
-        and (r.get("leftAt") is None or (isinstance(r["leftAt"], (int, float)) and not isinstance(r["leftAt"], bool)))
+        and all(r.get(k) is None or (isinstance(r[k], (int, float)) and not isinstance(r[k], bool)) for k in ("leftAt", "checkedAt"))
     }
     return out
+
+
+def forget_dispatched(session_id: str) -> None:
+    """Drop dispatch's record of a session deleted or resumed by hand, leaving the other records as they are; nothing to read is nothing to do."""
+    if not (CONFIG / "dispatch.json").exists():
+        return
+    with (CONFIG / "dispatch.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            state = json.loads((CONFIG / "dispatch.json").read_text())
+        except FileNotFoundError, json.JSONDecodeError:
+            return
+        if isinstance(state, dict) and isinstance(state.get("sessions"), dict) and session_id in state["sessions"]:
+            del state["sessions"][session_id]
+            write_state("dispatch.json", state)
 
 
 def clean_up_reviews(state: dict, board: dict, room: int, dry_run: bool = False) -> list[dict]:
     """Delete the review sessions dispatch started once their PR has been out of the review search (Needs review and Approved)
     for REVIEW_CLEANUP_HOURS, at most room of them; returns them as {"kind": "delete", "key", "title", "id" or "error"}.
 
-    A record whose job is gone is dropped, and one recorded under another review_query waits from the start again. A session
-    that is working, no longer linked to its PR, or that claude rm refused once is left alone. A dry run changes nothing."""
+    A record whose job is gone is dropped. The wait starts again when the record was found under another review_query, or when
+    no run looked at it for CLEANUP_GAP_S, since the PR may have come back meanwhile. A session that is working, no longer linked
+    to its PR, whose own prompt or name is not that of a review of the PR, or that claude rm refused once is left alone; so is a
+    record without the PR's url. A dry run changes nothing."""
     records = state["sessions"]
     cards = [*board["reviews"]["needs"], *board["reviews"]["approved"]]
     in_search = {c["key"] for c in cards if c.get("inSearch")}
@@ -1551,23 +1575,29 @@ def clean_up_reviews(state: dict, board: dict, room: int, dry_run: bool = False)
             continue
         except OSError, json.JSONDecodeError:
             continue
+        checked = rec.get("checkedAt")
+        if not dry_run:
+            rec["checkedAt"] = now
         if rec["query"] != REVIEW_QUERY or rec["key"] in in_search:
             if not dry_run:
                 rec.update(query=REVIEW_QUERY, leftAt=None)
             continue
-        if rec.get("leftAt") is None:
+        if rec.get("leftAt") is None or checked is None or now - checked > CLEANUP_GAP_S * 1000:
             if not dry_run:
                 rec["leftAt"] = now
             continue
-        job_state = job.get("state") if isinstance(job, dict) else None
+        job = job if isinstance(job, dict) else {}
+        job_state, intent, name, url = job.get("state"), job.get("intent"), job.get("name"), rec.get("url")
         if now - rec["leftAt"] < REVIEW_CLEANUP_HOURS * 3_600_000 or rec.get("failed") or not isinstance(job_state, str) or kind_of(job_state) == "working":
+            continue
+        if not (isinstance(url, str) and url and isinstance(intent, str) and url in intent and isinstance(name, str) and name.startswith("review ")):
             continue
         if REVIEW_PREFIX + rec["key"] not in (links.get(sid) or []) or len(done) >= room:
             continue
         entry = {"kind": "delete", "key": rec["key"], "title": titles.get(rec["key"], ""), "id": sid}
         if not dry_run:
             try:
-                delete_session(sid)
+                delete_session(sid, forget=False)
                 records.pop(sid)
             except Exception as err:  # noqa: BLE001 - a refusal (unpushed commits) is the user's to resolve; never retried
                 rec["failed"] = True
@@ -1630,7 +1660,7 @@ def dispatch(board: dict, dry_run: bool = False) -> list[dict]:
                         entry["error"] = str(err)
                     else:
                         if kind == "reviews":
-                            new_records[entry["id"]] = {"key": card["key"], "query": REVIEW_QUERY, "startedAt": now_ms(), "leftAt": None}
+                            new_records[entry["id"]] = {"key": card["key"], "url": card["url"], "query": REVIEW_QUERY, "startedAt": now_ms(), "leftAt": None}
                     seen.add(card["key"])
                 started.append(entry)
             state[kind] = sorted(seen)
