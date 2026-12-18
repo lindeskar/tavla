@@ -1510,7 +1510,7 @@ class BoardApp(App):
             if answer is not None:
                 self.start_session(card, answer[0], attach=answer[2], progress=answer[1], coordinator=answer[3])
 
-        progress_from = card["status"] if card.get("status") in core.NOT_STARTED and card.get("statusItem") else ""
+        progress_from = card["status"] if core.startable(card) else ""
         self.push_screen(AskPrompt(f"New background session on {card['key']}", progress_from, offer_attach=True, offer_coordinator=True), go)
 
     @work(thread=True)
