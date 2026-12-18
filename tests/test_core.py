@@ -195,6 +195,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "DISPATCH_MAX", 3)
     monkeypatch.setattr(core, "REVIEW_CLEANUP", True)
     monkeypatch.setattr(core, "REVIEW_CLEANUP_HOURS", 24)
+    monkeypatch.setattr(core, "DETAIL_HEIGHT", 14)
+    monkeypatch.setattr(core, "DETAIL_LEFT", "description")
     monkeypatch.setattr(core, "run", fake_run)
     monkeypatch.setattr(core, "graphql", fake_graphql)
     GRAPHQL_CALLS.clear()
@@ -2786,14 +2788,85 @@ def test_gate_holds_every_agent_in_a_gated_session_to_its_role():
     assert not (core.CONFIG / "roles" / "s-3").exists()
 
 
-def test_gate_lets_a_coordinator_session_push_and_open_prs_but_not_merge():
+def ask(question, answer, session_id="s-1", response=True):
+    event = {"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "session_id": session_id, "agent_type": "", "tool_input": {"questions": [{"question": question}]}}
+    if response:
+        event["tool_response"] = {"questions": [{"question": question}], "answers": {question: answer}}
+    else:
+        event["tool_input"]["answers"] = {question: answer}
+    return core.gate(event)
+
+
+@pytest.fixture
+def origins(monkeypatch):
+    """The GitHub remote of each made-up checkout, as `git remote get-url` answers it."""
+    remotes = {"/w/infra": "git@github.com:acme/infra.git", "/w/web": "https://github.com/acme/web"}
+
+    def fake(argv, timeout=60, cwd=None):
+        if argv[:2] == ["git", "-C"] and argv[3:5] == ["remote", "get-url"] and argv[2] in remotes:
+            return remotes[argv[2]] + "\n"
+        raise RuntimeError(f"not a git repository: {argv[2]}")
+
+    monkeypatch.setattr(core, "run", fake)
+
+
+def test_gate_lets_a_coordinator_session_push_and_open_prs_but_not_merge(origins):
     core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
+    ask("Approve the plan? Repos: acme/infra", "Approve plan")
     for command in ("git push -u origin fix-retry", "gh pr create --draft --title x --body y", "gh issue comment 9 --body done"):
-        assert core.gate(bash(command, "tavla:issue-worker", agent_id="a1")) is None, command
+        assert core.gate({**bash(command, "tavla:issue-worker", agent_id="a1"), "cwd": "/w/infra"}) is None, command
     for command in ("gh pr merge 412 --squash", "gh pr ready 412", "gh pr review 412 --approve", "gh api -X PUT repos/acme/infra/pulls/412/merge"):
         assert denied(bash(command, "tavla:issue-worker", agent_id="a1")), command
     # Its review of its own diff runs as the review agent, which is held to both roles.
     assert denied(bash("git push", "tavla:pr-review-lens", agent_id="a2"))
+
+
+def test_gate_keeps_a_coordinator_from_writing_to_github_before_the_user_approves(origins):
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
+    writes = ("git push -u origin fix-retry", "cd /w/infra && gh pr create --draft --title x", "gh issue comment 9 --repo acme/infra --body hi")
+    for command in writes:
+        assert denied({**bash(command, "tavla:issue-worker", agent_id="a1"), "cwd": "/w/infra"}), command
+    # Reading, committing and local tavla calls need no approval.
+    for command in ("gh pr view 412", "git commit -m wip", "git log --grep push", "tavla status --self 'plan: waiting'"):
+        assert core.gate({**bash(command, "tavla:issue-coordinator"), "cwd": "/w/infra"}) is None, command
+    # A question the user did not answer with Approve, or that names no repository, approves nothing.
+    ask("Approve the plan? Repos: acme/infra", "Change step 2")
+    ask("Approve the plan?", "Approve")
+    assert not (core.CONFIG / "approvals" / "s-1.json").exists()
+    # Answers the agent wrote into its own tool input are not the user's.
+    ask("Approve the plan? Repos: acme/infra", "Approve", response=False)
+    assert not (core.CONFIG / "approvals" / "s-1.json").exists()
+    ask("Implementation plan, 2 steps.\nRepos: acme/infra, acme/Web\nApprove?", "Approve (Recommended)")
+    assert json.loads((core.CONFIG / "approvals" / "s-1.json").read_text()) == {"repos": ["acme/infra", "acme/web"]}
+    for command in writes:
+        assert core.gate({**bash(command, "tavla:issue-worker", agent_id="a1"), "cwd": "/w/infra"}) is None, command
+
+
+def test_gate_holds_a_coordinator_to_the_repositories_approved(origins):
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
+    ask("Repos: acme/infra — approve?", "Approve")
+    for command, cwd in (
+        ("git -C /w/web push", "/w/infra"),
+        ("git push", "/w/web"),
+        ("cd /w/web && git push origin HEAD", "/w/infra"),
+        ("git push git@github.com:acme/other.git HEAD", "/w/infra"),
+        ("gh pr create -R acme/other --draft", "/w/infra"),
+        ("gh api -X POST repos/acme/other/issues/9/comments -f body=hi", "/w/infra"),
+        ("git push && cd /w/web && git push", "/w/infra"),
+        ("git push", "/not/a/checkout"),
+    ):
+        assert denied({**bash(command, "tavla:issue-worker", agent_id="a1"), "cwd": cwd}), command
+    for command, cwd in (
+        ("git -C /w/infra push -u origin fix", "/w/web"),
+        ("gh api repos/acme/infra/issues/9/comments -f body=hi", "/w/web"),
+        ("gh api graphql -f query='mutation { addSubIssue(input: {}) { clientMutationId } }'", "/w/web"),
+    ):
+        assert core.gate({**bash(command, "tavla:issue-worker", agent_id="a1"), "cwd": cwd}) is None, command
+    # Another session's approvals don't count, nor does a plain session's answer.
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-2", "agent_type": "tavla:issue-coordinator"})
+    assert denied({**bash("git push", "tavla:issue-coordinator", session_id="s-2"), "cwd": "/w/infra"})
+    ask("Repos: acme/infra — approve?", "Approve", session_id="s-3")
+    assert not (core.CONFIG / "approvals" / "s-3.json").exists()
 
 
 def test_gate_counts_the_agents_named_in_the_config_file(monkeypatch):
@@ -2859,7 +2932,7 @@ def test_coordinator_session_leads_its_card_and_carries_its_status(monkeypatch, 
     core.main(["dump"])
     out = capsys.readouterr().out
     assert "[coordinator]" in out and "      plan: waiting for approval" in out
-    assert core.main(["status", "--self"]) == 0 and core.load_statuses() == {}
+    assert core.main(["status", "--self"]) == 0 and core.load_statuses()["ffff6666"]["text"] == ""
     assert core.main(["status", "nope"]) == 1
 
 
@@ -3362,3 +3435,147 @@ def test_tui_shows_dispatch_deletions_as_a_toast_without_a_desktop_notification(
             assert alerted == [] and ("Deleted dddd4444: review session on acme/infra#51", "information") in toasts
 
     asyncio.run(scenario())
+
+
+def test_session_status_log_keeps_the_last_20_lines(monkeypatch):
+    clock = iter(range(1000, 2000))
+    monkeypatch.setattr(core, "now_ms", lambda: next(clock))
+    for n in range(25):
+        core.set_session_status("aaaa1111", f"step {n}")
+    entry = core.load_statuses()["aaaa1111"]
+    assert entry["text"] == "step 24"
+    assert [e["text"] for e in entry["log"]] == [f"step {n}" for n in range(5, 25)]
+
+
+def test_clearing_a_session_status_keeps_its_log():
+    core.set_session_status("aaaa1111", "plan: drafting")
+    core.set_session_status("aaaa1111", "")
+    entry = core.load_statuses()["aaaa1111"]
+    assert entry["text"] == "" and [e["text"] for e in entry["log"]] == ["plan: drafting"]
+    assert core.build_board()["cards"] and all(s["status"] == "" for c in core.build_board()["cards"] for s in c["sessions"])
+    core.set_session_status("bbbb2222", "")
+    assert "bbbb2222" not in core.load_statuses()  # nothing to keep
+
+
+def test_status_written_before_the_log_existed_counts_as_its_first_line():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "status.json").write_text(json.dumps({"aaaa1111": {"text": "old line", "at": 5}}))
+    assert core.status_log(core.load_statuses()["aaaa1111"]) == [{"text": "old line", "at": 5}]
+    core.set_session_status("aaaa1111", "new line")
+    assert [e["text"] for e in core.load_statuses()["aaaa1111"]["log"]] == ["old line", "new line"]
+
+
+def test_load_config_reads_the_detail_row():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    cfg = core.CONFIG / "config.toml"
+    for text, want in (('detail_height = 10\ndetail_left = "status"\n', (10, "status")), ('detail_height = 7\ndetail_left = "off"\n', (7, "off")), ("detail_height = 60\n", (60, "off"))):
+        cfg.write_text(text)
+        core.load_config()
+        assert (core.DETAIL_HEIGHT, core.DETAIL_LEFT) == want
+
+
+@pytest.mark.parametrize(
+    "text, key",
+    [
+        ('detail_height = "big"\n', "detail_height"),
+        ("detail_height = 6\n", "detail_height"),
+        ("detail_height = 61\n", "detail_height"),
+        ("detail_height = 10.0\n", "detail_height"),
+        ("detail_height = true\n", "detail_height"),
+        ('detail_left = "left"\n', "detail_left"),
+        ("detail_left = 3\n", "detail_left"),
+    ],
+)
+def test_load_config_rejects_a_bad_detail_row(text, key):
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "config.toml").write_text(text)
+    with pytest.raises(ValueError, match=key):
+        core.load_config()
+    assert (core.DETAIL_HEIGHT, core.DETAIL_LEFT) == (14, "description")
+
+
+def test_a_corrupt_status_file_is_not_replaced_by_one_entry():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    path = core.CONFIG / "status.json"
+    for corrupt in ('{"aaaa1111": {"text": "half', "[1, 2]"):
+        path.write_text(corrupt)
+        with pytest.raises(ValueError, match="status.json"):
+            core.set_session_status("bbbb2222", "plan: drafting")
+        assert path.read_text() == corrupt
+        assert core.load_statuses() == {}  # readers still see nothing rather than an error
+    path.write_text("")
+    core.set_session_status("bbbb2222", "plan: drafting")
+    assert core.load_statuses()["bbbb2222"]["text"] == "plan: drafting"
+    assert [f.name for f in core.CONFIG.iterdir() if f.name.startswith(".status.json.")] == []
+
+
+def test_tui_status_history_shows_a_bad_time_blank():
+    from tavla import tui
+
+    statuses = {"aaaa1111": {"log": [{"text": "string time", "at": "soon"}, {"text": "far future", "at": 10**30}, {"text": "bool time", "at": True}]}}
+    assert [e["at"] for e in core.status_log(statuses["aaaa1111"])] == [0, 10**30, 0]
+    lines = tui.status_history([{"id": "aaaa1111", "name": "me"}], statuses).splitlines()
+    assert lines[0] == "[$text-muted][/]  [b]me[/]  far future"
+    assert {line.rsplit("  ", 1)[1] for line in lines[1:]} == {"string time", "bool time"}
+
+
+def test_tui_detail_height_from_config(monkeypatch):
+    from tavla import tui
+
+    async def scenario(height):
+        monkeypatch.setattr(core, "DETAIL_HEIGHT", height)
+        app = tui.BoardApp()
+        async with app.run_test(size=(180, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            return app.query_one("#detail").region.height
+
+    assert asyncio.run(scenario(14)) == 14
+    assert asyncio.run(scenario(8)) == 8
+
+
+def test_tui_detail_left_off_sessions_take_full_width(monkeypatch):
+    from tavla import tui
+
+    async def scenario(left):
+        monkeypatch.setattr(core, "DETAIL_LEFT", left)
+        app = tui.BoardApp()
+        async with app.run_test(size=(180, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.wait_for_scheduled_animations()
+            await pilot.pause()
+            return app.query_one("#detail-issue").display, app.query_one("#detail-sessions").region.width, app.query_one("#detail").region.width
+
+    shown, sessions, row = asyncio.run(scenario("description"))
+    assert shown and sessions < row
+    shown, sessions, row = asyncio.run(scenario("off"))
+    assert not shown and sessions == row
+
+
+def test_tui_detail_left_status_shows_history(monkeypatch):
+    from tavla import tui
+
+    monkeypatch.setattr(core, "DETAIL_LEFT", "status")
+    clock, real_now = iter([1_000_000, 2_000_000]), core.now_ms
+    monkeypatch.setattr(core, "now_ms", lambda: next(clock))
+    core.set_session_status("aaaa1111", "plan: drafting")
+    core.set_session_status("aaaa1111", "implement: step [2] running")
+    monkeypatch.setattr(core, "now_ms", real_now)
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(180, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            blocked = app.query_one("#col-blocked")
+            blocked.focus()
+            blocked.index = 0
+            await pilot.pause()
+            assert not app.query_one("#detail-body").display
+            return str(app.query_one("#detail-status", tui.Static).render())
+
+    lines = asyncio.run(scenario()).splitlines()
+    assert len(lines) == 2
+    assert "fix flaky deploy" in lines[0] and lines[0].endswith("implement: step [2] running")  # newest first, text not read as markup
+    assert lines[1].endswith("plan: drafting")
+    assert tui.status_history([{"id": "bbbb2222", "name": "other"}], core.load_statuses()) == "[$text-muted]No status reported yet.[/]"
