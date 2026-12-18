@@ -1023,7 +1023,8 @@ class BoardApp(App):
 
     @work(thread=True, exclusive=True, group="dispatch")
     def dispatch(self, data: dict) -> None:
-        """Start the sessions auto_review and auto_coordinate ask for on this board's arrivals, and say what started."""
+        """Start the sessions auto_review and auto_coordinate ask for on this board's arrivals, and say what started or was deleted.
+        Only a start is worth a desktop notification."""
         try:
             started = core.dispatch(data)
         except Exception as err:  # noqa: BLE001
@@ -1033,6 +1034,8 @@ class BoardApp(App):
             text = core.dispatch_text(started).replace("\n", " · ")
             if any("error" in e for e in started):
                 self.call_from_thread(self.notify, text, severity="error", markup=False)
+            elif all(e["kind"] == "delete" for e in started):
+                self.call_from_thread(self.notify, text, markup=False)
             else:
                 self.call_from_thread(self.desktop_alert, text)
             self.call_from_thread(self.action_refresh)
