@@ -52,6 +52,12 @@ AUTO_REVIEW = False
 AUTO_COORDINATE = False
 # The most sessions one dispatch run starts; the rest wait for the next run.
 DISPATCH_MAX = 3
+# Rows of the detail row under the board, and what its left box shows (or "off": the sessions take the full width).
+DETAIL_HEIGHT = 14
+DETAIL_LEFTS = ("description", "status", "off")
+DETAIL_LEFT = "description"
+# The status lines kept per session in status.json, newest last.
+STATUS_LOG_MAX = 20
 # The agents of this repository's plugin and the role `tavla gate` holds their sessions to.
 GATED_AGENTS = {"pr-reviewer": "review", "pr-review-lens": "review", "issue-coordinator": "coordinator", "issue-worker": "coordinator"}
 # A manual link to a PR under review, kept in links.json beside the issue keys.
@@ -118,8 +124,11 @@ Ref = tuple[str, str, int]
 
 
 def load_config() -> None:
-    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT, AUTO_REVIEW, AUTO_COORDINATE and DISPATCH_MAX from CONFIG/config.toml; a missing file leaves the defaults."""
+    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT, AUTO_REVIEW, AUTO_COORDINATE, DISPATCH_MAX, DETAIL_HEIGHT and DETAIL_LEFT from CONFIG/config.toml; a missing file leaves the defaults.
+
+    A detail_height or detail_left that is not valid falls back to its default, since it only changes the layout."""
     global PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT, AUTO_REVIEW, AUTO_COORDINATE, DISPATCH_MAX
+    global DETAIL_HEIGHT, DETAIL_LEFT
     path = CONFIG / "config.toml"
     try:
         cfg = tomllib.loads(path.read_text())
@@ -163,6 +172,10 @@ def load_config() -> None:
     if cfg.get("session_dir"):
         SESSION_CWD = Path(str(cfg["session_dir"])).expanduser()
     THEME = str(cfg.get("theme") or THEME)
+    height = cfg.get("detail_height", DETAIL_HEIGHT)
+    DETAIL_HEIGHT = height if isinstance(height, int) and not isinstance(height, bool) and height >= 3 else 14
+    left = cfg.get("detail_left", DETAIL_LEFT)
+    DETAIL_LEFT = left if left in DETAIL_LEFTS else "description"
 
 
 class RateLimited(RuntimeError):
@@ -412,7 +425,8 @@ def session_roles() -> dict[str, str]:
 
 
 def load_statuses() -> dict[str, dict]:
-    """What each session last reported with `tavla status --self`, by session id: {"text", "at"}."""
+    """What each session reported with `tavla status --self`, by session id: {"text", "at", "log"}, the log a list of
+    {"text", "at"}, newest last. Files written before the log existed have no "log"; a cleared status has an empty text."""
     try:
         data = json.loads((CONFIG / "status.json").read_text())
     except FileNotFoundError, json.JSONDecodeError:
@@ -420,12 +434,27 @@ def load_statuses() -> dict[str, dict]:
     return data if isinstance(data, dict) else {}
 
 
+def status_log(status: object) -> list[dict]:
+    """A status.json entry's log, newest last; an entry from before the log existed counts its one line."""
+    if not isinstance(status, dict):
+        return []
+    log = status.get("log")
+    if isinstance(log, list):
+        return [{"text": str(e.get("text") or ""), "at": e.get("at") or 0} for e in log if isinstance(e, dict) and e.get("text")]
+    return [{"text": str(status["text"]), "at": status.get("at") or 0}] if status.get("text") else []
+
+
 def set_session_status(session_id: str, text: str) -> None:
-    """Record a session's own one-line status; an empty text clears it."""
+    """Record a session's own one-line status and add it to the session's log (the last STATUS_LOG_MAX kept);
+    an empty text clears the line and keeps the log."""
     statuses = load_statuses()
     text = " ".join(text.split())[:200]
+    log = status_log(statuses.get(session_id))
     if text:
-        statuses[session_id] = {"text": text, "at": now_ms()}
+        at = now_ms()
+        statuses[session_id] = {"text": text, "at": at, "log": [*log, {"text": text, "at": at}][-STATUS_LOG_MAX:]}
+    elif log:
+        statuses[session_id] = {"text": "", "at": now_ms(), "log": log}
     else:
         statuses.pop(session_id, None)
     CONFIG.mkdir(parents=True, exist_ok=True)

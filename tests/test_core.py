@@ -193,6 +193,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "AUTO_REVIEW", False)
     monkeypatch.setattr(core, "AUTO_COORDINATE", False)
     monkeypatch.setattr(core, "DISPATCH_MAX", 3)
+    monkeypatch.setattr(core, "DETAIL_HEIGHT", 14)
+    monkeypatch.setattr(core, "DETAIL_LEFT", "description")
     monkeypatch.setattr(core, "run", fake_run)
     monkeypatch.setattr(core, "graphql", fake_graphql)
     GRAPHQL_CALLS.clear()
@@ -2857,7 +2859,7 @@ def test_coordinator_session_leads_its_card_and_carries_its_status(monkeypatch, 
     core.main(["dump"])
     out = capsys.readouterr().out
     assert "[coordinator]" in out and "      plan: waiting for approval" in out
-    assert core.main(["status", "--self"]) == 0 and core.load_statuses() == {}
+    assert core.main(["status", "--self"]) == 0 and core.load_statuses()["ffff6666"]["text"] == ""
     assert core.main(["status", "nope"]) == 1
 
 
@@ -3019,3 +3021,105 @@ def test_tui_refresh_dispatches_and_says_what_started(monkeypatch):
             assert len(boards) >= 2  # the start is followed by a refresh, which finds nothing more
 
     asyncio.run(scenario())
+
+
+def test_session_status_log_keeps_the_last_20_lines(monkeypatch):
+    clock = iter(range(1000, 2000))
+    monkeypatch.setattr(core, "now_ms", lambda: next(clock))
+    for n in range(25):
+        core.set_session_status("aaaa1111", f"step {n}")
+    entry = core.load_statuses()["aaaa1111"]
+    assert entry["text"] == "step 24"
+    assert [e["text"] for e in entry["log"]] == [f"step {n}" for n in range(5, 25)]
+
+
+def test_clearing_a_session_status_keeps_its_log():
+    core.set_session_status("aaaa1111", "plan: drafting")
+    core.set_session_status("aaaa1111", "")
+    entry = core.load_statuses()["aaaa1111"]
+    assert entry["text"] == "" and [e["text"] for e in entry["log"]] == ["plan: drafting"]
+    assert core.build_board()["cards"] and all(s["status"] == "" for c in core.build_board()["cards"] for s in c["sessions"])
+    core.set_session_status("bbbb2222", "")
+    assert "bbbb2222" not in core.load_statuses()  # nothing to keep
+
+
+def test_status_written_before_the_log_existed_counts_as_its_first_line():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "status.json").write_text(json.dumps({"aaaa1111": {"text": "old line", "at": 5}}))
+    assert core.status_log(core.load_statuses()["aaaa1111"]) == [{"text": "old line", "at": 5}]
+    core.set_session_status("aaaa1111", "new line")
+    assert [e["text"] for e in core.load_statuses()["aaaa1111"]["log"]] == ["old line", "new line"]
+
+
+def test_load_config_reads_the_detail_row_and_falls_back_on_bad_values():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    cfg = core.CONFIG / "config.toml"
+    cfg.write_text('detail_height = 10\ndetail_left = "status"\n')
+    core.load_config()
+    assert (core.DETAIL_HEIGHT, core.DETAIL_LEFT) == (10, "status")
+    for text in ('detail_height = "big"\ndetail_left = "left"\n', "detail_height = 0\ndetail_left = 3\n", "detail_height = true\n"):
+        cfg.write_text(text)
+        core.load_config()
+        assert (core.DETAIL_HEIGHT, core.DETAIL_LEFT) == (14, "description")
+
+
+def test_tui_detail_height_from_config(monkeypatch):
+    from tavla import tui
+
+    async def scenario(height):
+        monkeypatch.setattr(core, "DETAIL_HEIGHT", height)
+        app = tui.BoardApp()
+        async with app.run_test(size=(180, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            return app.query_one("#detail").region.height
+
+    assert asyncio.run(scenario(14)) == 14
+    assert asyncio.run(scenario(8)) == 8
+
+
+def test_tui_detail_left_off_sessions_take_full_width(monkeypatch):
+    from tavla import tui
+
+    async def scenario(left):
+        monkeypatch.setattr(core, "DETAIL_LEFT", left)
+        app = tui.BoardApp()
+        async with app.run_test(size=(180, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.wait_for_scheduled_animations()
+            await pilot.pause()
+            return app.query_one("#detail-issue").display, app.query_one("#detail-sessions").region.width, app.query_one("#detail").region.width
+
+    shown, sessions, row = asyncio.run(scenario("description"))
+    assert shown and sessions < row
+    shown, sessions, row = asyncio.run(scenario("off"))
+    assert not shown and sessions == row
+
+
+def test_tui_detail_left_status_shows_history(monkeypatch):
+    from tavla import tui
+
+    monkeypatch.setattr(core, "DETAIL_LEFT", "status")
+    clock, real_now = iter([1_000_000, 2_000_000]), core.now_ms
+    monkeypatch.setattr(core, "now_ms", lambda: next(clock))
+    core.set_session_status("aaaa1111", "plan: drafting")
+    core.set_session_status("aaaa1111", "implement: step [2] running")
+    monkeypatch.setattr(core, "now_ms", real_now)
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(180, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            blocked = app.query_one("#col-blocked")
+            blocked.focus()
+            blocked.index = 0
+            await pilot.pause()
+            assert not app.query_one("#detail-body").display
+            return str(app.query_one("#detail-status", tui.Static).render())
+
+    lines = asyncio.run(scenario()).splitlines()
+    assert len(lines) == 2
+    assert "fix flaky deploy" in lines[0] and lines[0].endswith("implement: step [2] running")  # newest first, text not read as markup
+    assert lines[1].endswith("plan: drafting")
+    assert tui.status_history([{"id": "bbbb2222", "name": "other"}], core.load_statuses()) == "[$text-muted]No status reported yet.[/]"

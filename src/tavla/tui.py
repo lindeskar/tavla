@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from contextlib import suppress
 from pathlib import Path
@@ -146,6 +147,15 @@ def assign_parent_colors(cards: list[dict]) -> None:
 
 def parent_color(key: str) -> str:
     return PARENT_COLORS[parent_slots.get(key, zlib.crc32(key.encode()) % len(PARENT_COLORS))]
+
+
+def status_history(sessions: list[dict], statuses: dict[str, dict]) -> str:
+    """What the sessions reported with `tavla status --self`, newest first: time, session name and text, one line each."""
+    lines = [(e["at"], s["name"], e["text"]) for s in sessions for e in core.status_log(statuses.get(s["id"]))]
+    lines.sort(key=lambda t: t[0], reverse=True)
+    if not lines:
+        return "[$text-muted]No status reported yet.[/]"
+    return "\n".join(f"[$text-muted]{time.strftime('%b %d %H:%M', time.localtime(at / 1000))}[/]  [b]{escape(name)}[/]  {escape(text)}" for at, name, text in lines)
 
 
 def parent_number(key: str) -> int | None:
@@ -849,11 +859,11 @@ class BoardApp(App):
     .s-prs {{ width: 18; }}
     .s-result {{ width: 2fr; margin-right: 0; }}
     .row .s-ago, .row .s-id, .row .s-result {{ color: $text-muted; }}
-    #detail {{ height: 18; margin-top: 1; }}
+    #detail {{ margin-top: 1; }}
     #detail-issue {{ width: 40%; min-width: 40; margin: 0 1 0 0; background: $boost; border: round $panel; }}
     #detail-issue .col-header {{ margin-bottom: 0; }}
     #detail-body-scroll {{ height: 1fr; }}
-    #detail-body {{ padding: 0 1; background: transparent; }}
+    #detail-body, #detail-status {{ padding: 0 1; background: transparent; }}
     #detail-sessions {{ width: 1fr; height: 1fr; background: $boost; border: round $panel; }}
     #detail-sessions:focus-within {{ border: round $accent; }}
     #ask {{ width: 80; height: auto; padding: 1 2; border: round $accent; background: $surface; }}
@@ -907,7 +917,7 @@ class BoardApp(App):
         self.refresh_queued: bool | None = None  # a refresh asked for mid-load, and whether it forces
         self.rebuilding = False  # columns are being remounted: a refresh landing now is drawn by the fill that follows
         self.signatures: dict[str, str] = {}  # what each list last drew, so an unchanged one is left alone
-        self.body_shown: str | None = None
+        self.body_shown: tuple[str, str] | None = None  # what the left box of the detail shows: ("body" or "status", text)
 
     @property
     def filter(self) -> str:
@@ -920,13 +930,20 @@ class BoardApp(App):
         filter_box.show(False)
         yield filter_box
         yield Columns(id="columns")
-        with Horizontal(id="detail"):
-            with Vertical(id="detail-issue"):
+        detail = Horizontal(id="detail")
+        detail.styles.height = core.DETAIL_HEIGHT
+        with detail:
+            issue_box = Vertical(id="detail-issue")
+            issue_box.display = core.DETAIL_LEFT != "off"
+            with issue_box:
                 yield Horizontal(Label("", id="detail-icon", classes="card-icon"), IssueLink("", id="detail-link"), classes="col-header card-ref")
                 body_scroll = VerticalScroll(id="detail-body-scroll")
                 body_scroll.can_focus = False  # scrolls with the mouse; tab stays between the columns and the sessions
                 with body_scroll:
                     yield Markdown("", id="detail-body")
+                    status_box = Static("", id="detail-status")
+                    status_box.display = False
+                    yield status_box
             with Vertical(id="detail-sessions"):
                 yield Horizontal(Label("Sessions", classes="col-title"), Label("0", id="count-sessions", classes="col-count"), classes="col-header")
                 yield Horizontal(*(Label(t, classes=c) for t, c in zip(SESS_HEADER, SESS_CELLS)), classes="list-head")
@@ -1224,7 +1241,8 @@ class BoardApp(App):
         return f"{'pr' if self.current.get('isReview') else 'card'}:{self.current['key']}"
 
     async def show_detail(self) -> None:
-        """The issue body of the highlighted card, or an unlinked session's first prompt, beside its sessions."""
+        """The issue body of the highlighted card, or with detail_left = "status" its sessions' status history, beside its sessions.
+        An unlinked session shows its first prompt either way."""
         icon = self.query_one("#detail-icon", Label)
         link = self.query_one("#detail-link", IssueLink)
         # Re-read the selection so the detail follows a refresh, and drops a card or session that left the board.
@@ -1236,19 +1254,26 @@ class BoardApp(App):
             body = cur.get("body") or "*No description.*"
             sessions = cur["sessions"]
             past = cur.get("pastSessions") or []
+            history = status_history([*sessions, *past], core.load_statuses()) if core.DETAIL_LEFT == "status" else None
         elif cur:
             icon.update(f"[{SESSION_COLOR[cur['kind']]}]{GLYPH[cur['kind']]}[/]")
             link.text, link.url = f"unlinked session {cur['id']}", ""
             body = cur.get("intent") or "*No prompt recorded.*"
-            sessions, past = [cur], []
+            sessions, past, history = [cur], [], None
         else:
             icon.update("")
             link.text, link.url = "Select a card", ""
             body = ""
-            sessions, past = [], []
-        if body != self.body_shown:
-            self.body_shown = body
-            await self.query_one("#detail-body", Markdown).update(body)
+            sessions, past, history = [], [], None
+        shown = ("body", body) if history is None else ("status", history)
+        if shown != self.body_shown:
+            self.body_shown = shown
+            markdown, status = self.query_one("#detail-body", Markdown), self.query_one("#detail-status", Static)
+            markdown.display, status.display = history is None, history is not None
+            if history is None:
+                await markdown.update(body)
+            else:
+                status.update(history)
             self.query_one("#detail-body-scroll", VerticalScroll).scroll_home(animate=False)
         self.query_one("#count-sessions", Label).update(str(len(sessions)))
         # Deleted and ended sessions come last, under their own divider, as Backlog cards do in a column.
