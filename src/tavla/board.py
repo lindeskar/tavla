@@ -50,8 +50,11 @@ COORDINATOR_AGENT = ""
 # Start a session by itself on each PR that newly needs my review / each issue newly assigned to me (`dispatch`).
 AUTO_REVIEW = False
 AUTO_COORDINATE = False
-# The most sessions one dispatch run starts; the rest wait for the next run.
+# The most sessions one dispatch run starts or deletes; the rest wait for the next run.
 DISPATCH_MAX = 3
+# Delete the review sessions dispatch started once their PR has been out of the review search for REVIEW_CLEANUP_HOURS.
+REVIEW_CLEANUP = True
+REVIEW_CLEANUP_HOURS: float = 24
 # The agents of this repository's plugin and the role `tavla gate` holds their sessions to.
 GATED_AGENTS = {"pr-reviewer": "review", "pr-review-lens": "review", "issue-coordinator": "coordinator", "issue-worker": "coordinator"}
 # A manual link to a PR under review, kept in links.json beside the issue keys.
@@ -118,8 +121,23 @@ Ref = tuple[str, str, int]
 
 
 def load_config() -> None:
-    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT, AUTO_REVIEW, AUTO_COORDINATE and DISPATCH_MAX from CONFIG/config.toml; a missing file leaves the defaults."""
-    global PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT, AUTO_REVIEW, AUTO_COORDINATE, DISPATCH_MAX
+    """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT, AUTO_REVIEW, AUTO_COORDINATE, DISPATCH_MAX, REVIEW_CLEANUP and REVIEW_CLEANUP_HOURS from CONFIG/config.toml; a missing file leaves the defaults."""
+    global \
+        PROJECTS, \
+        ISSUE_REPOS, \
+        SESSION_CWD, \
+        THEME, \
+        TERMINAL, \
+        UNLINKED_DAYS, \
+        REVIEW_QUERY, \
+        REVIEW_SKILL, \
+        REVIEW_AGENT, \
+        COORDINATOR_AGENT, \
+        AUTO_REVIEW, \
+        AUTO_COORDINATE, \
+        DISPATCH_MAX, \
+        REVIEW_CLEANUP, \
+        REVIEW_CLEANUP_HOURS
     path = CONFIG / "config.toml"
     try:
         cfg = tomllib.loads(path.read_text())
@@ -145,7 +163,7 @@ def load_config() -> None:
     wrong = [k for k, v in review.items() if not isinstance(v, str)]
     if wrong:
         raise ValueError(f"{path}: {wrong[0]} must be a string, got {review[wrong[0]]!r}")
-    auto = {k: cfg.get(k, False) for k in ("auto_review", "auto_coordinate")}
+    auto = {k: cfg.get(k, default) for k, default in (("auto_review", False), ("auto_coordinate", False), ("review_cleanup", REVIEW_CLEANUP))}
     wrong = [k for k, v in auto.items() if not isinstance(v, bool)]
     if wrong:
         raise ValueError(f"{path}: {wrong[0]} must be true or false, got {auto[wrong[0]]!r}")
@@ -156,7 +174,11 @@ def load_config() -> None:
     most = cfg.get("dispatch_max", DISPATCH_MAX)
     if isinstance(most, bool) or not isinstance(most, int) or most < 1:
         raise ValueError(f"{path}: dispatch_max must be a whole number, 1 or more, got {most!r}")
+    hours = cfg.get("review_cleanup_hours", REVIEW_CLEANUP_HOURS)
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)) or hours <= 0:
+        raise ValueError(f"{path}: review_cleanup_hours must be a number of hours, more than 0, got {hours!r}")
     AUTO_REVIEW, AUTO_COORDINATE, DISPATCH_MAX = auto["auto_review"], auto["auto_coordinate"], most
+    REVIEW_CLEANUP, REVIEW_CLEANUP_HOURS = auto["review_cleanup"], hours
     PROJECTS, ISSUE_REPOS, TERMINAL, UNLINKED_DAYS = projects, repos, terminal, days
     REVIEW_QUERY, REVIEW_SKILL = review["review_query"], review["review_skill"]
     REVIEW_AGENT, COORDINATOR_AGENT = review["review_agent"].strip(), review["coordinator_agent"].strip()
@@ -849,13 +871,18 @@ def load_review_state() -> dict:
 
 
 def save_review_state(state: dict) -> None:
-    """Written to a temp file and renamed over, so a reader never sees half a file (which reads as empty and reseeds inNeeds)."""
+    """Written atomically: half a file reads as empty and reseeds inNeeds."""
+    write_state("reviews.json", state)
+
+
+def write_state(name: str, state: dict) -> None:
+    """Write CONFIG/name to a temp file and rename it over, so a reader never sees half a file."""
     CONFIG.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=CONFIG, prefix=".reviews.json.")
+    fd, tmp = tempfile.mkstemp(dir=CONFIG, prefix=f".{name}.")
     try:
         with os.fdopen(fd, "w") as f:
             f.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
-        os.replace(tmp, CONFIG / "reviews.json")
+        os.replace(tmp, CONFIG / name)
     except BaseException:
         with suppress(OSError):
             os.unlink(tmp)
@@ -1480,22 +1507,83 @@ def cache_is_current(name: str, ttl: float) -> bool:
 
 
 def load_dispatch_state() -> dict:
-    """dispatch.json: per kind, the keys dispatch has already seen; None until the kind's first run, which only records what is there."""
+    """dispatch.json: per kind, the keys dispatch has already seen; None until the kind's first run, which only records what is there.
+    sessions: the review sessions dispatch started, by id, as {"key", "query", "startedAt", "leftAt"} (and "failed" once claude rm
+    refused); a record that does not read as one is left out, so cleanup never deletes a session it did not start."""
     try:
         state = json.loads((CONFIG / "dispatch.json").read_text())
     except FileNotFoundError, json.JSONDecodeError:
         state = {}
     state = state if isinstance(state, dict) else {}
-    return {kind: state.get(kind) if isinstance(state.get(kind), list) else None for kind in ("reviews", "issues")}
+    out = {kind: state.get(kind) if isinstance(state.get(kind), list) else None for kind in ("reviews", "issues")}
+    sessions = state.get("sessions") if isinstance(state.get("sessions"), dict) else {}
+    out["sessions"] = {
+        sid: r
+        for sid, r in sessions.items()
+        if re.fullmatch(r"[0-9a-f]{8}", sid)
+        and isinstance(r, dict)
+        and isinstance(r.get("key"), str)
+        and isinstance(r.get("query"), str)
+        and (r.get("leftAt") is None or (isinstance(r["leftAt"], (int, float)) and not isinstance(r["leftAt"], bool)))
+    }
+    return out
+
+
+def clean_up_reviews(state: dict, board: dict, room: int, dry_run: bool = False) -> list[dict]:
+    """Delete the review sessions dispatch started once their PR has been out of the review search (Needs review and Approved)
+    for REVIEW_CLEANUP_HOURS, at most room of them; returns them as {"kind": "delete", "key", "title", "id" or "error"}.
+
+    A record whose job is gone is dropped, and one recorded under another review_query waits from the start again. A session
+    that is working, no longer linked to its PR, or that claude rm refused once is left alone. A dry run changes nothing."""
+    records = state["sessions"]
+    cards = [*board["reviews"]["needs"], *board["reviews"]["approved"]]
+    in_search = {c["key"] for c in cards if c.get("inSearch")}
+    titles = {c["key"]: c.get("title", "") for c in cards}
+    links = load_links()
+    now = now_ms()
+    done: list[dict] = []
+    for sid, rec in sorted(records.items()):
+        try:
+            job = json.loads((JOBS / sid / "state.json").read_text())
+        except FileNotFoundError:
+            if not dry_run:
+                records.pop(sid)
+            continue
+        except OSError, json.JSONDecodeError:
+            continue
+        if rec["query"] != REVIEW_QUERY or rec["key"] in in_search:
+            if not dry_run:
+                rec.update(query=REVIEW_QUERY, leftAt=None)
+            continue
+        if rec.get("leftAt") is None:
+            if not dry_run:
+                rec["leftAt"] = now
+            continue
+        job_state = job.get("state") if isinstance(job, dict) else None
+        if now - rec["leftAt"] < REVIEW_CLEANUP_HOURS * 3_600_000 or rec.get("failed") or not isinstance(job_state, str) or kind_of(job_state) == "working":
+            continue
+        if REVIEW_PREFIX + rec["key"] not in (links.get(sid) or []) or len(done) >= room:
+            continue
+        entry = {"kind": "delete", "key": rec["key"], "title": titles.get(rec["key"], ""), "id": sid}
+        if not dry_run:
+            try:
+                delete_session(sid)
+                records.pop(sid)
+            except Exception as err:  # noqa: BLE001 - a refusal (unpushed commits) is the user's to resolve; never retried
+                rec["failed"] = True
+                entry["error"] = str(err)
+        done.append(entry)
+    return done
 
 
 def dispatch(board: dict, dry_run: bool = False) -> list[dict]:
     """Start a review session on each PR that newly needs my review (auto_review) and a coordinator session on each
-    issue newly assigned to me (auto_coordinate); returns what was started as {"kind", "key", "title", "id" or "error"}.
+    issue newly assigned to me (auto_coordinate); returns what was started as {"kind", "key", "title", "id" or "error"}, followed by
+    the review sessions it deleted (clean_up_reviews, while auto_review and review_cleanup are on).
 
     Only arrivals count: a kind's first run records what is there and starts nothing, and a kind that is switched off
     forgets its record, so switching it on again starts from the then current lists. An arrival that already has a
-    session, live or deleted, is left alone. At most DISPATCH_MAX sessions start per run; the rest wait for the next.
+    session, live or deleted, is left alone. At most DISPATCH_MAX sessions start or are deleted per run; the rest wait for the next.
     A list GitHub has not answered for lately is skipped. A lock keeps two runs (the app and a timer) from starting twice."""
     if board.get("isOffline") or not (AUTO_REVIEW or AUTO_COORDINATE or (CONFIG / "dispatch.json").exists()):
         return []
@@ -1509,11 +1597,13 @@ def dispatch(board: dict, dry_run: bool = False) -> list[dict]:
         assigned = set()
         with suppress(FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
             assigned = {f"{i['repository']['nameWithOwner']}#{i['number']}".lower() for i in json.loads((CONFIG / "assigned-cache.json").read_text())["items"]}
+        reviews_current = cache_is_current("reviews-cache.json", REVIEWS_TTL_S)
         kinds = [
-            ("reviews", AUTO_REVIEW, cache_is_current("reviews-cache.json", REVIEWS_TTL_S), [c for c in board["reviews"]["needs"] if c.get("inSearch")]),
+            ("reviews", AUTO_REVIEW, reviews_current, [c for c in board["reviews"]["needs"] if c.get("inSearch")]),
             ("issues", AUTO_COORDINATE, cache_is_current("assigned-cache.json", ASSIGNED_TTL_S), [c for c in board["cards"] if c["key"] in assigned and c["isOpen"]]),
         ]
         started: list[dict] = []
+        new_records: dict[str, dict] = {}  # recorded after the cleanup, which must not take a job that is still being written for gone
         for kind, enabled, current, cards in kinds:
             if not enabled:
                 state[kind] = None
@@ -1538,17 +1628,27 @@ def dispatch(board: dict, dry_run: bool = False) -> list[dict]:
                         entry["id"] = new_review_session(card) if kind == "reviews" else new_session(card["url"], "", card["title"], coordinator=True)
                     except Exception as err:  # noqa: BLE001 - one failed start must not cost the others, nor repeat every run
                         entry["error"] = str(err)
+                    else:
+                        if kind == "reviews":
+                            new_records[entry["id"]] = {"key": card["key"], "query": REVIEW_QUERY, "startedAt": now_ms(), "leftAt": None}
                     seen.add(card["key"])
                 started.append(entry)
             state[kind] = sorted(seen)
+        if AUTO_REVIEW and REVIEW_CLEANUP and reviews_current:
+            started += clean_up_reviews(state, board, DISPATCH_MAX - len(started), dry_run)
+        state["sessions"].update(new_records)
         if not dry_run:
-            (CONFIG / "dispatch.json").write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+            write_state("dispatch.json", state)
         return started
 
 
 def dispatch_text(started: list[dict], dry_run: bool = False) -> str:
     lines = []
     for e in started:
+        if e["kind"] == "delete":
+            what = f"{e['id']}: review session on {e['key']}"
+            lines.append(f"Could not delete {what}: {e['error']}" if "error" in e else f"Would delete {what}" if dry_run else f"Deleted {what}")
+            continue
         what = f"{e['kind']} session on {e['key']} ({e['title']})"
         lines.append(f"Could not start a {what}: {e['error']}" if "error" in e else f"Would start a {what}" if dry_run else f"Started {e['id']}: {what}")
     return "\n".join(lines)
