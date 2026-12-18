@@ -3085,9 +3085,11 @@ def test_tui_refresh_dispatches_and_says_what_started(monkeypatch):
     async def scenario():
         app = tui.BoardApp()
         async with app.run_test(size=(190, 45)) as pilot:
-            await app.workers.wait_for_complete()
-            await pilot.pause()
-            await app.workers.wait_for_complete()
+            # Not wait_for_complete: the refresh the start asks for replaces the load worker, which can still be finishing, and waiting on it raises WorkerCancelled.
+            for _ in range(100):
+                if len(boards) >= 2:
+                    break
+                await pilot.pause(0.05)
             assert said == ["Started dddd4444: coordinator session on acme/infra#3 (Issue 3)"]
             assert len(boards) >= 2  # the start is followed by a refresh, which finds nothing more
 
