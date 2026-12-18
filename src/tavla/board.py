@@ -812,7 +812,10 @@ def _fetch_refs(uniq: list[Ref], errors: list[str]) -> dict[str, dict]:
             for j, (o, r, n) in enumerate(chunk)
         )
         try:
-            data = graphql(f"query {{ {body} }}").get("data") or {}
+            answer = graphql(f"query {{ {body} }}")
+            data = answer.get("data") or {}
+            if answer.get("errors") and not data:  # a query GitHub rejects whole; a missing alias still leaves data
+                raise RuntimeError(answer["errors"][0].get("message") or "no answer")
         except RateLimited:
             raise
         except Exception as err:  # noqa: BLE001
