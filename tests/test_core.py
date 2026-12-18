@@ -2935,6 +2935,44 @@ def test_gate_keeps_a_coordinator_from_writing_to_github_before_the_user_approve
         assert core.gate({**bash(command, "tavla:issue-worker", agent_id="a1"), "cwd": "/w/infra"}) is None, command
 
 
+HEREDOC_BODY = "gh issue close 5 -R acme/infra\ngh api graphql -f query='mutation { closeIssue(input: {}) { clientMutationId } }'\n"
+
+
+def test_gate_allows_a_heredoc_that_only_writes_a_file(origins):
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-2", "agent_type": "tavla:pr-reviewer"})
+    for opening, closing in (
+        ("cat > /tmp/x.sh <<'EOF'", "EOF"),
+        ("cat >> /tmp/x.sh <<EOF", "EOF"),
+        ('cat <<"EOF" > /tmp/x.sh', "EOF"),
+        ("cat <<EOF >> /tmp/x.sh", "EOF"),
+        ("tee /tmp/x.sh <<'EOF'", "EOF"),
+        ("tee -a /tmp/x.sh <<EOF >/dev/null", "EOF"),
+        ("cat > /tmp/x.sh <<-EOF", "\tEOF"),
+    ):
+        command = f"{opening}\n{HEREDOC_BODY}{closing}\nbash -n /tmp/x.sh"
+        for session in ("s-1", "s-2"):
+            assert core.gate({**bash(command, session_id=session), "cwd": "/w/infra"}) is None, (session, command)
+
+
+def test_gate_still_matches_a_heredoc_fed_to_a_program_or_a_write_after_it(origins):
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
+    core.gate({"hook_event_name": "SessionStart", "session_id": "s-2", "agent_type": "tavla:pr-reviewer"})
+    for command in (
+        f"bash <<'EOF'\n{HEREDOC_BODY}EOF",
+        f"sh <<EOF\n{HEREDOC_BODY}EOF",
+        f"cat <<'EOF' | sh\n{HEREDOC_BODY}EOF",
+        f"tee /tmp/x.sh <<EOF | bash\n{HEREDOC_BODY}EOF",
+        f"cat <<EOF\n{HEREDOC_BODY}EOF",
+        "cat > /tmp/x.md <<'EOF'\nnotes\nEOF\ngh issue close 5 -R acme/infra",
+        f"cat > /tmp/x.md <<EOF\n{HEREDOC_BODY}  EOF2\nEOF\ngh issue close 5 -R acme/infra",
+    ):
+        for session in ("s-1", "s-2"):
+            assert denied({**bash(command, session_id=session), "cwd": "/w/infra"}), (session, command)
+    # The mutation only a review session is held from: in a body fed to gh it is still matched.
+    assert denied(bash('gh api graphql --input - <<\'EOF\'\n{"query": "mutation { closeIssue(input: {}) { clientMutationId } }"}\nEOF', session_id="s-2"))
+
+
 def test_gate_holds_a_coordinator_to_the_repositories_approved(origins):
     core.gate({"hook_event_name": "SessionStart", "session_id": "s-1", "agent_type": "tavla:issue-coordinator"})
     ask("Repos: acme/infra — approve?", "Approve")

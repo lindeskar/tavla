@@ -1776,6 +1776,8 @@ GATE_DENY = {
         ),
     ],
 }
+# A heredoc that `cat` or `tee` writes to a file is text, not commands, so the gate drops its body; one fed to a program (`bash <<EOF`, `| sh`) keeps it.
+HEREDOC_FILE = re.compile(r"(\b(cat|tee)\b([^\n|;&<]*)<<-?[ \t]*(['\"]?)(\w+)\4([^\n|]*)\n)(?:.*?\n)?[ \t]*\5[ \t]*(?=\n|$)", re.DOTALL)
 
 
 def gate_role(agent_type: str) -> str:
@@ -1809,6 +1811,7 @@ def gate(event: dict) -> dict | None:
     if event.get("hook_event_name") != "PreToolUse" or event.get("tool_name") != "Bash":
         return None
     command = str((event.get("tool_input") or {}).get("command") or "")
+    command = HEREDOC_FILE.sub(lambda m: m[1] if m[2] == "tee" or ">" in m[3] + m[6] else m[0], command)
     for role in (r for r in roles if r in GATE_DENY):
         for pattern, why in GATE_DENY[role]:
             if re.search(pattern, command, re.DOTALL):
