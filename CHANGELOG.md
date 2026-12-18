@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.5.0](https://github.com/lindeskar/tavla/compare/v1.4.1...v1.5.0) (2026-12-18)
+
+
+### Features
+
+* a coordinator session asks only at the design, plan and review-findings gates, and its GitHub writes are refused in any repository the user has not approved ([#20](https://github.com/lindeskar/tavla/issues/20)) ([d00a58e](https://github.com/lindeskar/tavla/commit/d00a58e584ac7745c9e2ea2a1a77d47df3d354fb))
+* a coordinator session leads its card's sessions, marked, with the status it reports through tavla status --self on a second line ([c16f329](https://github.com/lindeskar/tavla/commit/c16f329082be1da92a12864b60694027aa96ff29))
+* an issue on no configured project is placed by its own GitHub issue status, so an In progress issue shows under In Progress ([#19](https://github.com/lindeskar/tavla/issues/19)) ([d7fdbcd](https://github.com/lindeskar/tavla/commit/d7fdbcd68b49f33da0acfd751e1455caac5b90a1))
+* auto_review and auto_coordinate start a session by themselves on each PR that newly needs review and each newly assigned issue, on every refresh or with tavla dispatch ([18a45b2](https://github.com/lindeskar/tavla/commit/18a45b206b13ed0b1bb566ff466d051e6a69d80e))
+* review and coordinator sessions run as the plugin's agents, set with review_agent and coordinator_agent, and a hook keeps a review session from writing to GitHub and a coordinator session from merging ([04fbf41](https://github.com/lindeskar/tavla/commit/04fbf41036521c9e2ec6a7fbc299bbd873102be6))
+* review sessions that auto_review started are deleted a day after their PR leaves the review search, unless review_cleanup is off ([#21](https://github.com/lindeskar/tavla/issues/21)) ([0bd8766](https://github.com/lindeskar/tavla/commit/0bd8766be348314100a876587fd1f55dfff513af))
+* the board and the review view each keep their own search ([d1dafc1](https://github.com/lindeskar/tavla/commit/d1dafc1f5d015ff384de0df5394123c31070866f))
+* the detail row's height and its left box (description, status history or off) are set in config.toml ([#18](https://github.com/lindeskar/tavla/issues/18)) ([76465b1](https://github.com/lindeskar/tavla/commit/76465b16fa6b311ac792585c433ec68cba59515f))
+
+
+### Bug Fixes
+
+* the gate no longer denies a command that writes a file whose heredoc text mentions a GitHub write ([#24](https://github.com/lindeskar/tavla/issues/24)) ([14cc27f](https://github.com/lindeskar/tavla/commit/14cc27f27fb676949f63a582ba32e75d0818ee81))
+
+
+### Documentation
+
+* work goes on a branch with a draft PR, small changes may go straight to main ([12b1aeb](https://github.com/lindeskar/tavla/commit/12b1aeb12e7f55aef921e02b6cbd33a24007cb1c))
+
 ## [1.4.1](https://github.com/lindeskar/tavla/compare/v1.4.0...v1.4.1) (2026-12-15)
 
 
