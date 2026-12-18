@@ -155,7 +155,14 @@ def status_history(sessions: list[dict], statuses: dict[str, dict]) -> str:
     lines.sort(key=lambda t: t[0], reverse=True)
     if not lines:
         return "[$text-muted]No status reported yet.[/]"
-    return "\n".join(f"[$text-muted]{time.strftime('%b %d %H:%M', time.localtime(at / 1000))}[/]  [b]{escape(name)}[/]  {escape(text)}" for at, name, text in lines)
+    return "\n".join(f"[$text-muted]{status_time(at)}[/]  [b]{escape(name)}[/]  {escape(text)}" for at, name, text in lines)
+
+
+def status_time(at: int) -> str:
+    """A status line's time, blank when the timestamp is out of range."""
+    with suppress(OverflowError, OSError, ValueError):
+        return time.strftime("%b %d %H:%M", time.localtime(at / 1000))
+    return ""
 
 
 def parent_number(key: str) -> int | None:

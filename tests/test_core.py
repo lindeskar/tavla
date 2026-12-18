@@ -3051,16 +3051,58 @@ def test_status_written_before_the_log_existed_counts_as_its_first_line():
     assert [e["text"] for e in core.load_statuses()["aaaa1111"]["log"]] == ["old line", "new line"]
 
 
-def test_load_config_reads_the_detail_row_and_falls_back_on_bad_values():
+def test_load_config_reads_the_detail_row():
     core.CONFIG.mkdir(parents=True, exist_ok=True)
     cfg = core.CONFIG / "config.toml"
-    cfg.write_text('detail_height = 10\ndetail_left = "status"\n')
-    core.load_config()
-    assert (core.DETAIL_HEIGHT, core.DETAIL_LEFT) == (10, "status")
-    for text in ('detail_height = "big"\ndetail_left = "left"\n', "detail_height = 0\ndetail_left = 3\n", "detail_height = true\n"):
+    for text, want in (('detail_height = 10\ndetail_left = "status"\n', (10, "status")), ('detail_height = 7\ndetail_left = "off"\n', (7, "off")), ("detail_height = 60\n", (60, "off"))):
         cfg.write_text(text)
         core.load_config()
-        assert (core.DETAIL_HEIGHT, core.DETAIL_LEFT) == (14, "description")
+        assert (core.DETAIL_HEIGHT, core.DETAIL_LEFT) == want
+
+
+@pytest.mark.parametrize(
+    "text, key",
+    [
+        ('detail_height = "big"\n', "detail_height"),
+        ("detail_height = 6\n", "detail_height"),
+        ("detail_height = 61\n", "detail_height"),
+        ("detail_height = 10.0\n", "detail_height"),
+        ("detail_height = true\n", "detail_height"),
+        ('detail_left = "left"\n', "detail_left"),
+        ("detail_left = 3\n", "detail_left"),
+    ],
+)
+def test_load_config_rejects_a_bad_detail_row(text, key):
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    (core.CONFIG / "config.toml").write_text(text)
+    with pytest.raises(ValueError, match=key):
+        core.load_config()
+    assert (core.DETAIL_HEIGHT, core.DETAIL_LEFT) == (14, "description")
+
+
+def test_a_corrupt_status_file_is_not_replaced_by_one_entry():
+    core.CONFIG.mkdir(parents=True, exist_ok=True)
+    path = core.CONFIG / "status.json"
+    for corrupt in ('{"aaaa1111": {"text": "half', "[1, 2]"):
+        path.write_text(corrupt)
+        with pytest.raises(ValueError, match="status.json"):
+            core.set_session_status("bbbb2222", "plan: drafting")
+        assert path.read_text() == corrupt
+        assert core.load_statuses() == {}  # readers still see nothing rather than an error
+    path.write_text("")
+    core.set_session_status("bbbb2222", "plan: drafting")
+    assert core.load_statuses()["bbbb2222"]["text"] == "plan: drafting"
+    assert [f.name for f in core.CONFIG.iterdir() if f.name.startswith(".status.json.")] == []
+
+
+def test_tui_status_history_shows_a_bad_time_blank():
+    from tavla import tui
+
+    statuses = {"aaaa1111": {"log": [{"text": "string time", "at": "soon"}, {"text": "far future", "at": 10**30}, {"text": "bool time", "at": True}]}}
+    assert [e["at"] for e in core.status_log(statuses["aaaa1111"])] == [0, 10**30, 0]
+    lines = tui.status_history([{"id": "aaaa1111", "name": "me"}], statuses).splitlines()
+    assert lines[0] == "[$text-muted][/]  [b]me[/]  far future"
+    assert {line.rsplit("  ", 1)[1] for line in lines[1:]} == {"string time", "bool time"}
 
 
 def test_tui_detail_height_from_config(monkeypatch):

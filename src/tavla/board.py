@@ -54,6 +54,8 @@ AUTO_COORDINATE = False
 DISPATCH_MAX = 3
 # Rows of the detail row under the board, and what its left box shows (or "off": the sessions take the full width).
 DETAIL_HEIGHT = 14
+# The smallest detail row that still shows one session line: the sessions box's border, header and list head take 6.
+DETAIL_HEIGHT_MIN, DETAIL_HEIGHT_MAX = 7, 60
 DETAIL_LEFTS = ("description", "status", "off")
 DETAIL_LEFT = "description"
 # The status lines kept per session in status.json, newest last.
@@ -126,7 +128,7 @@ Ref = tuple[str, str, int]
 def load_config() -> None:
     """Set PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT, AUTO_REVIEW, AUTO_COORDINATE, DISPATCH_MAX, DETAIL_HEIGHT and DETAIL_LEFT from CONFIG/config.toml; a missing file leaves the defaults.
 
-    A detail_height or detail_left that is not valid falls back to its default, since it only changes the layout."""
+    A value that is not valid raises ValueError naming the file and the key."""
     global PROJECTS, ISSUE_REPOS, SESSION_CWD, THEME, TERMINAL, UNLINKED_DAYS, REVIEW_QUERY, REVIEW_SKILL, REVIEW_AGENT, COORDINATOR_AGENT, AUTO_REVIEW, AUTO_COORDINATE, DISPATCH_MAX
     global DETAIL_HEIGHT, DETAIL_LEFT
     path = CONFIG / "config.toml"
@@ -173,9 +175,12 @@ def load_config() -> None:
         SESSION_CWD = Path(str(cfg["session_dir"])).expanduser()
     THEME = str(cfg.get("theme") or THEME)
     height = cfg.get("detail_height", DETAIL_HEIGHT)
-    DETAIL_HEIGHT = height if isinstance(height, int) and not isinstance(height, bool) and height >= 3 else 14
+    if isinstance(height, bool) or not isinstance(height, int) or not DETAIL_HEIGHT_MIN <= height <= DETAIL_HEIGHT_MAX:
+        raise ValueError(f"{path}: detail_height must be a whole number from {DETAIL_HEIGHT_MIN} to {DETAIL_HEIGHT_MAX}, got {height!r}")
     left = cfg.get("detail_left", DETAIL_LEFT)
-    DETAIL_LEFT = left if left in DETAIL_LEFTS else "description"
+    if left not in DETAIL_LEFTS:
+        raise ValueError(f"{path}: detail_left must be one of {', '.join(DETAIL_LEFTS)}, got {left!r}")
+    DETAIL_HEIGHT, DETAIL_LEFT = height, left
 
 
 class RateLimited(RuntimeError):
@@ -440,13 +445,31 @@ def status_log(status: object) -> list[dict]:
         return []
     log = status.get("log")
     if isinstance(log, list):
-        return [{"text": str(e.get("text") or ""), "at": e.get("at") or 0} for e in log if isinstance(e, dict) and e.get("text")]
-    return [{"text": str(status["text"]), "at": status.get("at") or 0}] if status.get("text") else []
+        return [{"text": str(e.get("text") or ""), "at": at_ms(e.get("at"))} for e in log if isinstance(e, dict) and e.get("text")]
+    return [{"text": str(status["text"]), "at": at_ms(status.get("at"))}] if status.get("text") else []
+
+
+def at_ms(at: object) -> int:
+    """A status.json time in epoch ms; anything but a whole number reads as 0."""
+    return at if isinstance(at, int) and not isinstance(at, bool) else 0
 
 
 def set_session_status(session_id: str, text: str) -> None:
     """Record a session's own one-line status and add it to the session's log (the last STATUS_LOG_MAX kept);
-    an empty text clears the line and keeps the log."""
+    an empty text clears the line and keeps the log.
+
+    status.json is written to a temp file and renamed over, so a reader never sees half a file. A status.json that is
+    not empty and not a JSON object raises ValueError and is left as it is, rather than replaced by this one entry."""
+    path = CONFIG / "status.json"
+    with suppress(FileNotFoundError):
+        raw = path.read_text()
+        if raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"{path} does not parse ({err}); fix or remove it to record a status") from err
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{path} is not a JSON object; fix or remove it to record a status")
     statuses = load_statuses()
     text = " ".join(text.split())[:200]
     log = status_log(statuses.get(session_id))
@@ -458,7 +481,15 @@ def set_session_status(session_id: str, text: str) -> None:
     else:
         statuses.pop(session_id, None)
     CONFIG.mkdir(parents=True, exist_ok=True)
-    (CONFIG / "status.json").write_text(json.dumps(statuses, indent=2, sort_keys=True) + "\n")
+    fd, tmp = tempfile.mkstemp(dir=CONFIG, prefix=".status.json.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(statuses, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def session_extras(session_id: str, full_id: str, roles: dict[str, str], statuses: dict[str, dict]) -> dict:

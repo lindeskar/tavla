@@ -67,13 +67,12 @@ auto_coordinate = true
 # The most sessions one dispatch run starts; the rest wait for the next run. Default: 3.
 dispatch_max = 3
 
-# Rows of the detail row under the board, 3 or more. Default: 14.
+# Rows of the detail row under the board, 7 to 60. Default: 14.
 detail_height = 14
 
 # What the detail row's left box shows: "description" (the issue body, the default),
 # "status" (what the card's sessions reported with tavla status --self, newest first)
 # or "off" (no left box: the sessions list takes the full width).
-# A detail_height or detail_left that is not valid falls back to its default.
 detail_left = "description"
 
 # GitHub Projects whose Status field places a card in a column, in precedence order:
