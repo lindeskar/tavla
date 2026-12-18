@@ -1776,6 +1776,16 @@ GATE_DENY = {
         ),
     ],
 }
+# The gate drops the body of a heredoc that `cat` or `tee` writes to a file, unless its delimiter is unquoted and the body
+# holds `$(` or a backtick, which bash runs; one fed to a program (`bash <<EOF`, `| sh`) keeps it.
+HEREDOC_FILE = re.compile(r"(\b(cat|tee)\b([^\n|;&<]*)<<-?[ \t]*(['\"]?)(\w+)\4([^\n|]*)\n)((?:.*?\n)?)[ \t]*\5[ \t]*(?=\n|$)", re.DOTALL)
+
+
+def drop_heredoc_file(m: re.Match) -> str:
+    """A HEREDOC_FILE match without the body bash only writes to a file, or the whole match when bash may run part of it."""
+    if not (m[2] == "tee" or ">" in m[3] + m[6]) or not m[4] and ("$(" in m[7] or "`" in m[7]):
+        return m[0]
+    return m[1]
 
 
 def gate_role(agent_type: str) -> str:
@@ -1809,6 +1819,7 @@ def gate(event: dict) -> dict | None:
     if event.get("hook_event_name") != "PreToolUse" or event.get("tool_name") != "Bash":
         return None
     command = str((event.get("tool_input") or {}).get("command") or "")
+    command = HEREDOC_FILE.sub(drop_heredoc_file, command)
     for role in (r for r in roles if r in GATE_DENY):
         for pattern, why in GATE_DENY[role]:
             if re.search(pattern, command, re.DOTALL):
