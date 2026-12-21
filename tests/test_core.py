@@ -3181,6 +3181,42 @@ def test_dispatch_leaves_arrivals_with_a_session_and_caps_a_run(monkeypatch):
     assert core.dispatch(board()) == [] and len(calls) == 3
 
 
+def test_dispatch_leaves_a_sub_issue_to_the_coordinator_of_its_parent(monkeypatch):
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    monkeypatch.setattr(core, "AUTO_COORDINATE", True)
+    monkeypatch.setattr(core, "COORDINATOR_AGENT", "tavla:issue-coordinator")
+    (core.CONFIG / "roles").mkdir(parents=True)
+    (core.CONFIG / "roles" / "full-past").write_text("coordinator\n")
+    parent = lambda n: {"key": f"acme/infra#{n}", "title": f"Issue {n}"}
+
+    def board(issues, with_coordinator=None, past_coordinator=None):
+        b = dispatch_board(issues=issues)
+        for c in b["cards"]:
+            c["parent"] = parent(1) if c["key"] in ("acme/infra#2", "acme/infra#3") else parent(10) if c["key"] == "acme/infra#11" else None
+            if c["key"] == with_coordinator:
+                c["sessions"] = [{"id": "live", "role": "coordinator"}]
+            if c["key"] == past_coordinator:
+                c["pastSessions"] = [{"id": "past", "sessionId": "full-past"}]
+        return b
+
+    core.dispatch(board([1]))
+    assert core.dispatch(board([1, 2], with_coordinator="acme/infra#1")) == []  # #1 has a live coordinator, so #2 is its to break down
+    assert core.dispatch(board([1, 2])) == []  # and #2 stays left to it after that session is gone
+    assert [e["key"] for e in core.dispatch(board([1, 2, 10, 11]))] == ["acme/infra#10"]  # #11 arrived with its parent, which comes first
+    assert core.dispatch(board([1, 2, 3, 10, 11], past_coordinator="acme/infra#1")) == [] and len(calls) == 1  # a deleted coordinator counts too
+
+
+def test_dispatch_starts_a_coordinator_on_a_sub_issue_whose_parent_has_none(monkeypatch):
+    monkeypatch.setattr(core, "AUTO_COORDINATE", True)
+    monkeypatch.setattr(core, "COORDINATOR_AGENT", "tavla:issue-coordinator")
+    core.dispatch(dispatch_board(issues=[1]))
+    b = dispatch_board(issues=[1, 2])
+    b["cards"][0]["sessions"] = [{"id": "plain", "role": ""}]
+    b["cards"][1]["parent"] = {"key": "acme/infra#1", "title": "Issue 1"}
+    assert [e["key"] for e in core.dispatch(b, dry_run=True)] == ["acme/infra#2"]
+
+
 def test_dispatch_skips_stale_lists_and_forgets_a_kind_that_is_switched_off(monkeypatch):
     calls = []
     monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
