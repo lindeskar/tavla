@@ -1680,7 +1680,7 @@ def dispatch(board: dict, dry_run: bool = False) -> list[dict]:
 
     Only arrivals count: a kind's first run records what is there and starts nothing, and a kind that is switched off
     forgets its record, so switching it on again starts from the then current lists. An arrival that already has a
-    session, live or deleted, is left alone. At most DISPATCH_MAX sessions start or are deleted per run; the rest wait for the next.
+    session, live or deleted, is left alone, and so is an issue whose parent has a coordinator session. At most DISPATCH_MAX sessions start or are deleted per run; the rest wait for the next.
     A list GitHub has not answered for lately is skipped. A lock keeps two runs (the app and a timer) from starting twice."""
     if board.get("isOffline") or not (AUTO_REVIEW or AUTO_COORDINATE or (CONFIG / "dispatch.json").exists()):
         return []
@@ -1695,9 +1695,17 @@ def dispatch(board: dict, dry_run: bool = False) -> list[dict]:
         with suppress(FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
             assigned = {f"{i['repository']['nameWithOwner']}#{i['number']}".lower() for i in json.loads((CONFIG / "assigned-cache.json").read_text())["items"]}
         reviews_current = cache_is_current("reviews-cache.json", REVIEWS_TTL_S)
+        # A sub-issue of an issue that has a coordinator, live or deleted, is that coordinator's to break down: it gets none of its own.
+        roles = session_roles()
+        coordinated = {
+            c["key"] for c in board["cards"] if any(s.get("role") == "coordinator" or roles.get(s.get("sessionId") or "") == "coordinator" for s in [*c["sessions"], *(c.get("pastSessions") or [])])
+        }
+        issues = sorted(
+            (c for c in board["cards"] if c["key"] in assigned and c["isOpen"]), key=lambda c: bool(c.get("parent"))
+        )  # parents first, so a child that arrives with its parent is left to it
         kinds = [
             ("reviews", AUTO_REVIEW, reviews_current, [c for c in board["reviews"]["needs"] if c.get("inSearch")]),
-            ("issues", AUTO_COORDINATE, cache_is_current("assigned-cache.json", ASSIGNED_TTL_S), [c for c in board["cards"] if c["key"] in assigned and c["isOpen"]]),
+            ("issues", AUTO_COORDINATE, cache_is_current("assigned-cache.json", ASSIGNED_TTL_S), issues),
         ]
         started: list[dict] = []
         new_records: dict[str, dict] = {}  # recorded after the cleanup, which must not take a job that is still being written for gone
@@ -1714,7 +1722,7 @@ def dispatch(board: dict, dry_run: bool = False) -> list[dict]:
             for card in cards:
                 if card["key"] in seen:
                     continue
-                if card["sessions"] or card.get("pastSessions"):
+                if card["sessions"] or card.get("pastSessions") or (kind == "issues" and (card.get("parent") or {}).get("key") in coordinated):
                     seen.add(card["key"])
                     continue
                 if len(started) >= DISPATCH_MAX:
@@ -1729,6 +1737,8 @@ def dispatch(board: dict, dry_run: bool = False) -> list[dict]:
                         if kind == "reviews":
                             new_records[entry["id"]] = {"key": card["key"], "url": card["url"], "query": REVIEW_QUERY, "startedAt": now_ms(), "leftAt": None}
                     seen.add(card["key"])
+                if kind == "issues" and "error" not in entry:
+                    coordinated.add(card["key"])
                 started.append(entry)
             state[kind] = sorted(seen)
         if AUTO_REVIEW and REVIEW_CLEANUP and reviews_current:
