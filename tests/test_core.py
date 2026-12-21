@@ -3582,6 +3582,29 @@ def test_tui_shows_dispatch_deletions_as_a_toast_without_a_desktop_notification(
     asyncio.run(scenario())
 
 
+def test_tui_shows_a_dispatched_review_start_as_a_toast_without_a_desktop_notification(monkeypatch):
+    from tavla import tui
+
+    monkeypatch.setattr(core, "AUTO_REVIEW", True)
+    boards, alerted, toasts = [], [], []
+    monkeypatch.setattr(
+        core, "dispatch", lambda board, dry_run=False: boards.append(board) or ([{"kind": "review", "key": "acme/infra#51", "title": "PR 51", "id": "dddd4444"}] if len(boards) == 1 else [])
+    )
+    monkeypatch.setattr(tui.BoardApp, "desktop_alert", lambda self, text: alerted.append(text))
+    monkeypatch.setattr(tui.BoardApp, "notify", lambda self, text, **kw: toasts.append(text))
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            for _ in range(100):
+                if len(boards) >= 2:
+                    break
+                await pilot.pause(0.05)
+            assert alerted == [] and "Started dddd4444: review session on acme/infra#51 (PR 51)" in toasts
+
+    asyncio.run(scenario())
+
+
 def test_session_status_log_keeps_the_last_20_lines(monkeypatch):
     clock = iter(range(1000, 2000))
     monkeypatch.setattr(core, "now_ms", lambda: next(clock))
