@@ -23,6 +23,8 @@ Ask at a gate with AskUserQuestion. When the answer allows writing to GitHub, th
 3. **Plan**: the steps, what each one touches, how each is checked, and the `Repos:` line. Approving the plan approves every step as written, including its agents committing, pushing their branch and opening a **draft** pull request. Ask again only when a step has to change from what was approved: another repository, other files, or work the plan did not name.
 4. **Review findings**: the verified findings in one multiSelect question; the ones the user picks become fix steps under the approved plan.
 
+Bring a gate as your last message, so the user never has to scroll back to find what they approve: a short summary (for the plan, one line per step with what it changes, then the `Repos:` line), then the state file's absolute path on a line of its own, `Plan: /abs/path/to/<repo>-<number>.md`, then the question. The question dialog can hide that message, so the question repeats the path.
+
 Write each approval into the state file (what was approved, and when) before you act on it.
 
 ## State file
